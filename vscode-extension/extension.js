@@ -13,6 +13,7 @@ const { execFile } = require('child_process');
 const ROOT = path.join(os.homedir(), '.claude', 'switchboard');
 const COMMANDS = path.join(ROOT, 'commands');
 const ACKS = path.join(ROOT, 'acks');
+const ALIVE = path.join(ROOT, 'extensions');
 const MAX_TEXT = 10000;
 const seen = new Set();
 
@@ -98,10 +99,27 @@ async function handle(file) {
   try { fs.writeFileSync(path.join(ACKS, `${cmd.id}.json`), JSON.stringify(ack), { mode: 0o600 }); } catch {}
 }
 
+/** Tell the Switchboard app this window's extension is loaded (refreshed every 10 s). */
+function heartbeat(context) {
+  const file = path.join(ALIVE, `${process.pid}.json`);
+  const beat = () => {
+    try {
+      fs.writeFileSync(file, JSON.stringify({
+        version: context.extension.packageJSON.version, app: vscode.env.appName,
+        window: vscode.workspace.name || '', ts: Date.now() / 1000,
+      }), { mode: 0o600 });
+    } catch {}
+  };
+  beat();
+  const timer = setInterval(beat, 10000);
+  context.subscriptions.push({ dispose: () => { clearInterval(timer); try { fs.unlinkSync(file); } catch {} } });
+}
+
 function activate(context) {
-  for (const dir of [ROOT, COMMANDS, ACKS]) {
+  for (const dir of [ROOT, COMMANDS, ACKS, ALIVE]) {
     try { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch {}
   }
+  heartbeat(context);
   // Ignore anything already waiting when the window starts.
   try { for (const f of fs.readdirSync(COMMANDS)) seen.add(f); } catch {}
   const watcher = fs.watch(COMMANDS, (_event, name) => {

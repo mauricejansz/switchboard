@@ -26,7 +26,9 @@ without hunting for the right terminal.
   tab running that session.
 
 **Stays out of your way**
-- Always on top, on every Space and over full-screen apps; drag it anywhere.
+- Always on top; drag it anywhere. ✳︎ menu → **Window** chooses whether it
+  shows on **all desktops** or **this desktop only**, and whether it **stays
+  where you put it** or **follows the mouse** to your other displays.
 - Never steals your keyboard — it only takes focus while you type in it.
 - macOS notifications and sounds when a session needs you or finishes (toggle
   them in the ✳︎ menu); the menu-bar icon shows how many are waiting.
@@ -159,7 +161,8 @@ version would show the session list as a panel inside the VS Code extension.
 | "Needs your answer" never shows | Check the hooks are in `~/.claude/settings.json` (`./setup.sh` again) and look at `~/.claude/switchboard/hook-errors.log`. |
 | "Open in VS Code" doesn't select the terminal | Run **Developer: Restart Extension Host** in that window. |
 | With several VS Code windows the wrong one comes forward | Known limit: the right terminal tab is selected, but macOS raises the last-used window. |
-| The window is off-screen | ✳︎ menu → Show / Hide; it resets to the top-right if its saved spot is off-screen. |
+| The window is off-screen | ✳︎ menu → Window → **Reset position** (also happens by itself when its display is unplugged). |
+| It's missing on another desktop | ✳︎ menu → Window → **On all desktops**, or Show / Hide to bring it to the current one. |
 
 ## Development
 

@@ -6,13 +6,15 @@ cd "$(dirname "$0")/.."
 
 VERSION=$(cat VERSION)
 APP=build/Switchboard.app
-rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" build/obj
+mkdir -p build/obj
 
+# Compile first: a failed build must not leave a half-deleted app behind.
 for arch in arm64 x86_64; do
   swiftc -O -swift-version 5 -target "$arch-apple-macos14" \
     app/main.swift -o "build/obj/Switchboard-$arch"
 done
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS"
 lipo -create build/obj/Switchboard-arm64 build/obj/Switchboard-x86_64 \
   -output "$APP/Contents/MacOS/Switchboard"
 

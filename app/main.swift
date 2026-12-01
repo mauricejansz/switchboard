@@ -26,6 +26,7 @@ let hudSessionsDir = hudDir.appendingPathComponent("sessions")
 let responsesDir = hudDir.appendingPathComponent("responses")
 let commandsDir = hudDir.appendingPathComponent("commands")
 let acksDir = hudDir.appendingPathComponent("acks")
+let extensionsDir = hudDir.appendingPathComponent("extensions")
 let heartbeatFile = hudDir.appendingPathComponent("app.alive")
 
 let panelWidth: CGFloat = 380
@@ -152,6 +153,7 @@ struct SessionVM: Identifiable {
     let activity: [Step]
     let files: [String]
     let tasks: [TaskItem]
+    let backgroundShell: Bool   // finished, but a background shell is still running
 
     var tasksDone: Int { tasks.filter { $0.status == "completed" }.count }
     var currentTask: TaskItem? { tasks.first { $0.status == "in_progress" } }
@@ -258,6 +260,8 @@ final class Store: ObservableObject {
     var sound = UserDefaults.standard.object(forKey: "sound") as? Bool ?? true
     /// Asks the window to take (true) or give back (false) the keyboard.
     var wantsKeyboard: ((Bool) -> Void)?
+    /// Opens the settings menu (same as the ✳︎ menu-bar icon).
+    var showMenu: (() -> Void)?
 
     private var timer: Timer?
     private var seenNeeds: Set<String> = []
@@ -390,6 +394,7 @@ final class Store: ObservableObject {
         let activity = h?.activity ?? []
         var status: Status
         var detail = ""
+        var backgroundShell = false
 
         if let p = h?.pending, p.kind != "terminal" || h?.state == "needs_input" {
             status = .needsAnswer
@@ -410,6 +415,12 @@ final class Store: ObservableObject {
                 } else {
                     detail = "Thinking…"
                 }
+            case "shell" where h?.state == "done":
+                // Claude finished its turn (and may be asking you something);
+                // only a background shell is still running.
+                status = .done
+                detail = firstLine(plain(h?.last_message ?? "")) ?? "Finished"
+                backgroundShell = true
             case "shell":
                 status = .shell
                 detail = "Shell command"
@@ -443,7 +454,7 @@ final class Store: ObservableObject {
             since: Date(timeIntervalSince1970: max(regTime, hudTime)),
             turnStart: h?.turn_started_at.map { Date(timeIntervalSince1970: $0) },
             turnEnd: h?.turn_ended_at.map { Date(timeIntervalSince1970: $0) },
-            activity: activity, files: h?.files ?? [], tasks: tasks)
+            activity: activity, files: h?.files ?? [], tasks: tasks, backgroundShell: backgroundShell)
     }
 
     // MARK: Answers
@@ -534,19 +545,41 @@ final class Store: ObservableObject {
         }
     }
 
+    /// Is the companion extension loaded in at least one VS Code / Cursor window?
+    func companionLoaded() -> Bool {
+        let fm = FileManager.default
+        for url in (try? fm.contentsOfDirectory(at: extensionsDir, includingPropertiesForKeys: nil)) ?? [] {
+            if let d = try? Data(contentsOf: url),
+               let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+               let ts = j["ts"] as? Double, Date().timeIntervalSince1970 - ts < 30 { return true }
+        }
+        return false
+    }
+
+    /// Why a command didn't arrive, in words you can act on.
+    func unreachable(_ s: SessionVM) -> String {
+        let app = host(for: s.pid)?.name ?? "VS Code"
+        if !companionLoaded() {
+            return "\(app) hasn't loaded the Switchboard extension yet — run \"Developer: Restart Extension Host\" in \(app) once."
+        }
+        return "Couldn't find this session's terminal in \(app)."
+    }
+
     func reply(_ s: SessionVM, _ text: String) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         composing = nil
         releaseKeyboard()
         command(s, "reply", text: text) { [weak self] ok in
-            self?.show(s.id, ok ? "Sent" : "Couldn't reach the terminal — needs VS Code or Cursor with the companion extension", ok)
+            guard let self else { return }
+            self.show(s.id, ok ? "Sent" : self.unreachable(s), ok)
         }
     }
 
     func stop(_ s: SessionVM) {
         command(s, "interrupt") { [weak self] ok in
-            self?.show(s.id, ok ? "Stopped" : "Couldn't reach the terminal — needs VS Code or Cursor with the companion extension", ok)
+            guard let self else { return }
+            self.show(s.id, ok ? "Stopped" : self.unreachable(s), ok)
         }
     }
 
@@ -696,6 +729,26 @@ func replyText(_ s: String) -> AttributedString {
         out += markdown(line) + AttributedString("\n")
     }
     return out
+}
+
+/// The question Claude ends its reply with, if it does: the last paragraph,
+/// when it contains a "?". Shown on its own so it isn't lost below the fold.
+func closingQuestion(_ s: String) -> String? {
+    let paragraphs = s.components(separatedBy: "\n\n")
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+    guard let last = paragraphs.last, last.contains("?"), !last.hasPrefix("```") else { return nil }
+    // Keep it short: from the sentence that holds the first "?" in the last paragraph.
+    let flat = last.replacingOccurrences(of: "\n", with: " ")
+    guard let q = flat.range(of: "?") else { return nil }
+    // The sentence starts after the last ". " or "! " — not at dots inside "v0.3.0".
+    let before = String(flat[..<q.lowerBound])
+    let ns = before as NSString
+    let breaks = (try? NSRegularExpression(pattern: "[.!]\\s+"))?
+        .matches(in: before, range: NSRange(location: 0, length: ns.length)) ?? []
+    let sentence = ((breaks.last.map { ns.substring(from: $0.range.upperBound) } ?? before) + "?")
+        .trimmingCharacters(in: .whitespaces)
+    return sentence.count > 400 ? String(sentence.prefix(400)) + "…" : sentence
 }
 
 func markdown(_ s: String) -> AttributedString {
@@ -1060,6 +1113,7 @@ struct SessionRow: View {
         } else if s.status != .needsAnswer {
             parts.append(s.status.label)
         }
+        if s.backgroundShell { parts.append("shell running") }
         if !s.tasks.isEmpty && s.tasksDone < s.tasks.count { parts.append("\(s.tasksDone)/\(s.tasks.count)") }
         parts.append(s.detail)
         return parts.joined(separator: " · ")
@@ -1158,27 +1212,52 @@ struct SessionRow: View {
                     Text(s.detail).font(.system(size: 11)).foregroundColor(.hudText.opacity(0.9)).lineLimit(2)
                 }
             }
+            // What you'd be replying to.
+            if let m = s.lastMessage, !m.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    SectionLabel(text: "CLAUDE'S LAST REPLY")
+                    lastReply(m, lines: store.composing == s.id ? 7 : 3)
+                }
+            }
         case .done, .idle:
             VStack(alignment: .leading, spacing: 3) {
                 SectionLabel(text: "RESULT")
                 if let m = s.lastMessage, !m.isEmpty {
-                    let full = store.showFull.contains(s.id)
-                    let long = m.count > 420 || m.filter { $0 == "\n" }.count > 6
-                    Text(replyText(m)).font(.system(size: 11)).foregroundColor(.hudText.opacity(0.9))
-                        .textSelection(.enabled)
-                        .lineLimit(full ? nil : 7)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if long {
-                        Button(full ? "Show less" : "Show more") {
-                            if full { store.showFull.remove(s.id) } else { store.showFull.insert(s.id) }
-                        }
-                        .buttonStyle(.plain).font(.system(size: 10, weight: .semibold)).foregroundColor(.hudOrange)
-                    }
+                    lastReply(m, lines: 7)
                 } else {
                     Text("Waiting for a prompt").font(.system(size: 11)).foregroundColor(.hudDim)
                 }
             }
+        }
+    }
+
+    /// Claude's reply, formatted; the first `lines` lines with "Show more".
+    /// A question at the end — what you'd reply to — is pulled out on top.
+    @ViewBuilder func lastReply(_ m: String, lines: Int) -> some View {
+        if let q = closingQuestion(m) {
+            HStack(alignment: .top, spacing: 7) {
+                Image(systemName: "questionmark.bubble.fill").font(.system(size: 11)).foregroundColor(.hudOrange)
+                Text(markdown(q)).font(.system(size: 11.5, weight: .medium)).foregroundColor(.hudText)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(8)
+            .background(RoundedRectangle(cornerRadius: 7).fill(Color.hudOrange.opacity(0.10)))
+            .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.hudOrange.opacity(0.35), lineWidth: 1))
+        }
+        let full = store.showFull.contains(s.id)
+        let long = m.count > lines * 60 || m.filter { $0 == "\n" }.count >= lines
+        Text(replyText(m)).font(.system(size: 11)).foregroundColor(.hudText.opacity(0.9))
+            .textSelection(.enabled)
+            .lineLimit(full ? nil : lines)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+        if long {
+            Button(full ? "Show less" : "Show more") {
+                if full { store.showFull.remove(s.id) } else { store.showFull.insert(s.id) }
+            }
+            .buttonStyle(.plain).font(.system(size: 10, weight: .semibold)).foregroundColor(.hudOrange)
         }
     }
 
@@ -1325,6 +1404,13 @@ struct HudView: View {
             if c.needs > 0 { pill("\(c.needs) waiting", .hudAmber) }
             if c.working > 0 { pill("\(c.working) working", .hudOrange) }
             if c.done > 0 { pill("\(c.done) done", .hudGreen) }
+            Button { store.showMenu?() } label: {
+                Image(systemName: "gearshape.fill")
+                    .font(.system(size: 10.5)).foregroundColor(.hudDim)
+                    .frame(width: 18, height: 18).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Settings")
             Button {
                 withAnimation(.easeInOut(duration: 0.15)) { store.collapsed.toggle() }
             } label: {
@@ -1364,6 +1450,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     var topLeft: NSPoint?
     var badge: AnyCancellable?
 
+    // Window settings (✳︎ menu → Window), remembered between launches.
+    var allDesktops: Bool {
+        get { UserDefaults.standard.object(forKey: "allDesktops") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "allDesktops") }
+    }
+    var followMouse: Bool {
+        get { UserDefaults.standard.bool(forKey: "followMouse") }
+        set { UserDefaults.standard.set(newValue, forKey: "followMouse") }
+    }
+    private var followTimer: Timer?
+    private var candidate: (frame: NSRect, since: Date)?
+
     func applicationDidFinishLaunching(_ note: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
@@ -1380,8 +1478,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         panel.level = .floating
         panel.isMovableByWindowBackground = true
         panel.hidesOnDeactivate = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.delegate = self
+        applyDesktops(reshow: false)
+        applyFollow()
 
         if let screen = NSScreen.main?.visibleFrame {
             topLeft = NSPoint(x: screen.maxX - panelWidth - 16, y: screen.maxY - 12)
@@ -1394,6 +1493,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         panel.orderFrontRegardless()
 
         store.wantsKeyboard = { [weak self] want in self?.keyboard(want) }
+        store.showMenu = { [weak self] in
+            guard let self else { return }
+            self.buildMenu().popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+        }
 
         // The panel is always on top already, so a waiting session only expands
         // and pulses in place — it never pulls itself forward. If you hid the
@@ -1405,6 +1508,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             self?.statusItem.button?.title = waiting > 0 ? "✳︎ \(waiting)" : "✳︎"
         }
         statusItem.menu = buildMenu()
+
+        // A display was plugged in or out: refresh the menu, and rescue the
+        // window if the display it was on is gone.
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.statusItem.menu = self.buildMenu()
+                if let tl = self.topLeft, !NSScreen.screens.contains(where: { $0.frame.contains(tl) }) {
+                    self.resetPosition()
+                }
+            }
+        }
 
         let center = UNUserNotificationCenter.current()
         center.delegate = self
@@ -1425,8 +1541,88 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         bg.state = store.showBackground ? .on : .off
         menu.addItem(bg)
         menu.addItem(.separator())
+        let window = NSMenuItem(title: "Window", action: nil, keyEquivalent: "")
+        window.submenu = windowMenu()
+        menu.addItem(window)
+        menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Switchboard", action: #selector(quit), keyEquivalent: "q")
         return menu
+    }
+
+    func windowMenu() -> NSMenu {
+        let m = NSMenu()
+        func item(_ title: String, _ on: Bool, _ action: Selector, enabled: Bool = true) {
+            let i = NSMenuItem(title: title, action: enabled ? action : nil, keyEquivalent: "")
+            i.state = on ? .on : .off
+            m.addItem(i)
+        }
+        m.addItem(.sectionHeader(title: "Desktops"))
+        item("On all desktops", allDesktops, #selector(setAllDesktops))
+        item("On this desktop only", !allDesktops, #selector(setOneDesktop))
+        m.addItem(.sectionHeader(title: "Displays"))
+        let several = NSScreen.screens.count > 1
+        item("Stay where I put it", !followMouse, #selector(setStay))
+        item(several ? "Follow the mouse to other displays" : "Follow the mouse (needs a 2nd display)",
+             followMouse, #selector(setFollow), enabled: several || followMouse)
+        m.addItem(.separator())
+        m.addItem(withTitle: "Reset position", action: #selector(resetPosition), keyEquivalent: "")
+        return m
+    }
+
+    /// All desktops: visible on every Space and over full-screen apps.
+    /// One desktop: stays on the Space it is shown on (Show / Hide brings it to the current one).
+    func applyDesktops(reshow: Bool = true) {
+        panel.collectionBehavior = allDesktops
+            ? [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            : [.fullScreenAuxiliary]
+        if reshow && panel.isVisible {
+            panel.orderOut(nil)
+            panel.orderFrontRegardless() // re-attach to the desktop you are on now
+        }
+    }
+
+    func applyFollow() {
+        followTimer?.invalidate()
+        followTimer = nil
+        candidate = nil
+        guard followMouse else { return }
+        followTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.followTick() }
+        }
+    }
+
+    /// Move to the display the mouse has rested on for a moment, keeping the
+    /// same distance from that display's top-right corner.
+    func followTick() {
+        guard panel.isVisible, NSScreen.screens.count > 1, NSEvent.pressedMouseButtons == 0,
+              let tl = topLeft else { return }
+        let mouse = NSEvent.mouseLocation
+        guard let target = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }),
+              let current = NSScreen.screens.first(where: { $0.frame.contains(tl) })
+                ?? NSScreen.screens.first(where: { $0.frame.intersects(panel.frame) })
+        else { return }
+        if target.frame == current.frame { candidate = nil; return }
+        if candidate?.frame != target.frame { candidate = (target.frame, Date()); return }
+        guard let c = candidate, Date().timeIntervalSince(c.since) > 0.8 else { return }
+        candidate = nil
+        let from = current.visibleFrame, to = target.visibleFrame
+        let x = min(max(to.maxX - (from.maxX - tl.x), to.minX), to.maxX - panelWidth)
+        let y = min(max(to.maxY - (from.maxY - tl.y), to.minY + 120), to.maxY)
+        topLeft = NSPoint(x: x, y: y)
+        pinTop()
+    }
+
+    @objc func setAllDesktops() { allDesktops = true; applyDesktops(); statusItem.menu = buildMenu() }
+    @objc func setOneDesktop() { allDesktops = false; applyDesktops(); statusItem.menu = buildMenu() }
+    @objc func setStay() { followMouse = false; applyFollow(); statusItem.menu = buildMenu() }
+    @objc func setFollow() { followMouse = true; applyFollow(); statusItem.menu = buildMenu() }
+
+    @objc func resetPosition() {
+        guard let screen = (NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
+                            ?? NSScreen.main)?.visibleFrame else { return }
+        topLeft = NSPoint(x: screen.maxX - panelWidth - 16, y: screen.maxY - 12)
+        pinTop()
+        panel.orderFrontRegardless()
     }
 
     /// Take the keyboard while a text field is in use; give it back afterwards.
