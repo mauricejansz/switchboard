@@ -9,13 +9,30 @@ without hunting for the right terminal.
 
 <!-- screenshot: docs/screenshot.png -->
 
+**See what's happening**
+- Sessions listed by their real title — the same one VS Code shows on the
+  terminal tab — with the project folder underneath.
+- Live status and timing: *Working 4m 12s · Edit invoice.py*, *Done in 6m*.
+- Activity timeline of the last steps (read, edit, run, search, agents, MCP
+  tools) with failures marked; Claude's task list with a progress bar; the
+  files changed this turn; Claude's last reply, formatted.
+
+**Answer and steer without switching windows**
+- **Questions**: pick an option, or type your own answer ("Other…").
+- **Permission prompts**: see the *full* command or edit, then Allow / Deny.
+- **Reply**: type a message into a finished or idle session (or queue one
+  while it works). **Stop**: interrupt Claude, like pressing Esc.
+- **Open in VS Code / Cursor / iTerm / Terminal**: jumps to the exact terminal
+  tab running that session.
+
+**Stays out of your way**
 - Always on top, on every Space and over full-screen apps; drag it anywhere.
-- Pops open by itself when a session needs you.
-- Click a session to see your last prompt and Claude's last reply.
-- **Questions** (`AskUserQuestion`): pick an option right in the window.
-- **Permission prompts**: see the full command and Allow / Deny it.
-- **Open in VS Code / Cursor / iTerm / Terminal**: jumps to the editor — and,
-  with the companion extension, to the exact terminal tab running that session.
+- Never steals your keyboard — it only takes focus while you type in it.
+- macOS notifications and sounds when a session needs you or finishes (toggle
+  them in the ✳︎ menu); the menu-bar icon shows how many are waiting.
+
+Reply, Stop and jump-to-terminal go through the small companion extension, so
+they work for sessions in VS Code and Cursor terminals.
 
 ## Requirements
 
@@ -80,7 +97,7 @@ ID, so macOS will refuse to open it at first: right-click → **Open**, or run
 | `switchboard-hook.py status` (async, every event) | Last prompt, current tool, "needs input", Claude's last reply. |
 | `switchboard-hook.py ask` (`PreToolUse` on `AskUserQuestion`) | Shows the question and options; returns your pick via `updatedInput.answers`. |
 | `switchboard-hook.py permit` (`PermissionRequest`) | Shows the full request; returns Allow or Deny. |
-| Companion extension | Finds the terminal whose shell is a parent of the Claude process and shows it. |
+| Companion extension | Watches `~/.claude/switchboard/commands/`; the window whose terminal is running that Claude process shows it, types a reply into it, or sends Esc to stop it, and answers in `acks/`. |
 
 The two answering hooks only wait while the app is running (it refreshes
 `~/.claude/switchboard/app.alive` every 0.7 s). Quit the app and they return
@@ -101,6 +118,11 @@ Read this before installing — the hooks can approve permission prompts.
   the full tool input for edits and other tools) in a scrollable box. If a
   request is too long to show in full (> 20 000 characters), **Allow is not
   offered** — you must review it in the terminal.
+- **Typing into terminals is fenced in.** Reply and Stop only ever type into
+  the terminal whose Claude process is alive right now — never into a plain
+  shell prompt after Claude has exited. Replies are sent as plain pasted text
+  (control characters and escape sequences are stripped, max 10 000
+  characters).
 - **Only interactive sessions.** Background / SDK sessions (e.g. plugins
   running `claude -p`) are never held or answered by the window.
 - **Local files, private to you.** Session state (which includes your recent

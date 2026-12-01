@@ -1,67 +1,111 @@
-// Switchboard companion — runs in every VS Code window. The Switchboard app writes
-// ~/.claude/switchboard/focus.json {pid, ts}; the window whose terminal is running that
-// Claude process shows that terminal (panel or editor tab) and writes focus-ack.json.
+// Switchboard companion — runs in every VS Code / Cursor window.
+//
+// The Switchboard app drops a command into ~/.claude/switchboard/commands/:
+//   {id, ts, pid, action: "focus" | "reply" | "interrupt", text?}
+// The one window whose terminal is running that Claude process carries it out
+// and answers in ~/.claude/switchboard/acks/<id>.json. Other windows ignore it.
 const vscode = require('vscode');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFile } = require('child_process');
 
-const HUD = path.join(os.homedir(), '.claude', 'switchboard');
-const REQ = path.join(HUD, 'focus.json');
-const ACK = path.join(HUD, 'focus-ack.json');
-let lastTs = 0;
+const ROOT = path.join(os.homedir(), '.claude', 'switchboard');
+const COMMANDS = path.join(ROOT, 'commands');
+const ACKS = path.join(ROOT, 'acks');
+const MAX_TEXT = 10000;
+const seen = new Set();
 
-/** pid and all its parent pids, so we match the shell a terminal started. */
-function ancestors(pid) {
+/** pid → {ppid, comm} for every process. */
+function processTable() {
   return new Promise((resolve) => {
-    execFile('/bin/ps', ['-A', '-o', 'pid=,ppid='], (err, out) => {
-      const parent = new Map();
+    execFile('/bin/ps', ['-A', '-o', 'pid=,ppid=,comm='], { maxBuffer: 8 << 20 }, (err, out) => {
+      const table = new Map();
       if (!err) {
         for (const line of out.split('\n')) {
-          const [p, pp] = line.trim().split(/\s+/).map(Number);
-          if (p) parent.set(p, pp);
+          const m = line.match(/^\s*(\d+)\s+(\d+)\s+(.*)$/);
+          if (m) table.set(Number(m[1]), { ppid: Number(m[2]), comm: m[3] });
         }
       }
-      const chain = new Set();
-      let cur = pid;
-      while (cur && cur > 1 && !chain.has(cur)) { chain.add(cur); cur = parent.get(cur); }
-      resolve(chain);
+      resolve(table);
     });
   });
 }
 
-async function handle() {
-  let req;
-  try { req = JSON.parse(fs.readFileSync(REQ, 'utf8')); } catch { return; }
-  if (!req || !req.pid || req.ts <= lastTs || Date.now() / 1000 - req.ts > 5) return;
-  lastTs = req.ts;
-  const chain = await ancestors(Number(req.pid));
+/**
+ * The terminal in this window that is running Claude process `pid`, or null.
+ * Refuses unless that pid is alive and really is Claude — so text is never
+ * typed into a plain shell prompt after Claude has exited.
+ */
+async function findTerminal(pid) {
+  const table = await processTable();
+  const me = table.get(pid);
+  if (!me || !/claude/i.test(path.basename(me.comm))) return null;
+  const chain = new Set();
+  for (let cur = pid; cur > 1 && table.has(cur) && !chain.has(cur); cur = table.get(cur).ppid) {
+    chain.add(cur);
+  }
   for (const term of vscode.window.terminals) {
     const tpid = await term.processId;
-    if (tpid && chain.has(tpid)) {
-      // Works for panel terminals and terminals opened as editor tabs.
-      // The Switchboard app brings VS Code itself to the front.
+    if (tpid && chain.has(tpid)) return term;
+  }
+  return null;
+}
+
+/** Plain text only: no escape sequences or control characters except newline and tab. */
+function clean(text) {
+  return String(text || '').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '').slice(0, MAX_TEXT);
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function run(cmd, term) {
+  switch (cmd.action) {
+    case 'focus':
       term.show(false);
-      try {
-        fs.writeFileSync(ACK, JSON.stringify({
-          ts: req.ts, pid: req.pid, window: vscode.workspace.name || '', terminal: term.name,
-        }));
-      } catch {}
+      return;
+    case 'reply': {
+      const text = clean(cmd.text).trim();
+      if (!text) throw new Error('empty reply');
+      // Bracketed paste keeps multi-line replies in one message; then Enter.
+      term.sendText(`\u001b[200~${text}\u001b[201~`, false);
+      await sleep(120);
+      term.sendText('\r', false);
       return;
     }
+    case 'interrupt':
+      term.sendText('\u001b', false); // Esc — Claude Code stops what it is doing
+      return;
+    default:
+      throw new Error(`unknown action ${cmd.action}`);
   }
 }
 
+async function handle(file) {
+  if (!file.endsWith('.json') || seen.has(file)) return;
+  const full = path.join(COMMANDS, file);
+  let cmd;
+  try { cmd = JSON.parse(fs.readFileSync(full, 'utf8')); } catch { return; }
+  if (!cmd || !cmd.id || !cmd.pid || Date.now() / 1000 - cmd.ts > 5) return;
+  seen.add(file);
+
+  const term = await findTerminal(Number(cmd.pid));
+  if (!term) { seen.delete(file); return; } // not ours — another window may own it
+
+  let ack = { id: cmd.id, ok: true, window: vscode.workspace.name || '', terminal: term.name };
+  try { await run(cmd, term); } catch (e) { ack = { ...ack, ok: false, error: String(e.message || e) }; }
+  try { fs.unlinkSync(full); } catch {}
+  try { fs.writeFileSync(path.join(ACKS, `${cmd.id}.json`), JSON.stringify(ack), { mode: 0o600 }); } catch {}
+}
+
 function activate(context) {
-  try { fs.mkdirSync(HUD, { recursive: true }); } catch {}
-  // Don't replay an old request when a window starts.
-  try { lastTs = JSON.parse(fs.readFileSync(REQ, 'utf8')).ts || 0; } catch {}
-  let timer;
-  const watcher = fs.watch(HUD, (_event, name) => {
-    if (name !== 'focus.json') return;
-    clearTimeout(timer);
-    timer = setTimeout(handle, 30);
+  for (const dir of [ROOT, COMMANDS, ACKS]) {
+    try { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch {}
+  }
+  // Ignore anything already waiting when the window starts.
+  try { for (const f of fs.readdirSync(COMMANDS)) seen.add(f); } catch {}
+  const watcher = fs.watch(COMMANDS, (_event, name) => {
+    if (name) setTimeout(() => handle(name), 30);
   });
   context.subscriptions.push({ dispose: () => watcher.close() });
 }
