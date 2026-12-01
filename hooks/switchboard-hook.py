@@ -2,16 +2,13 @@
 """Switchboard hook — feeds the floating window.
 
 Usage (from settings.json):  switchboard-hook.py status   (async, every event)
-                             switchboard-hook.py ask      (sync, PreToolUse AskUserQuestion)
-                             switchboard-hook.py permit   (sync, PermissionRequest)
 
-Writes ~/.claude/switchboard/sessions/<session_id>.json. The blocking modes wait for the
-app to drop ~/.claude/switchboard/responses/<id>.json, but only while the app is
-running (fresh ~/.claude/switchboard/app.alive); otherwise they return at once and
-Claude Code behaves exactly as without the hook.
+Writes ~/.claude/switchboard/sessions/<session_id>.json for the app to show. It never
+holds Claude up: questions and permission prompts appear in the terminal as usual,
+and Switchboard only mirrors them. An answer given in Switchboard is typed into that
+terminal prompt by the companion extension.
 """
 import fcntl
-import glob
 import json
 import os
 import re
@@ -21,9 +18,6 @@ import uuid
 
 HUD = os.path.expanduser("~/.claude/switchboard")
 SESSIONS = os.path.join(HUD, "sessions")
-RESPONSES = os.path.join(HUD, "responses")
-HEARTBEAT = os.path.join(HUD, "app.alive")
-MAX_WAIT = 570  # stay under the 600 s hook timeout
 MAX_SHOWN = 20000  # longer than this and the app won't offer "Allow"
 MAX_ACTIVITY = 12  # steps kept for the timeline
 MAX_FILES = 50
@@ -31,41 +25,6 @@ EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 
 # Prompts and replies are written here — keep them private to this user.
 os.umask(0o077)
-
-
-def app_alive():
-    try:
-        return time.time() - os.path.getmtime(HEARTBEAT) < 5
-    except OSError:
-        return False
-
-
-def interactive(sid):
-    """Only interactive terminal sessions may be answered from Switchboard.
-
-    Background/SDK sessions (e.g. plugins running `claude -p`) are hidden in the
-    app, so blocking them would hang them on a question nobody can see.
-    """
-    ep = os.environ.get("CLAUDE_CODE_ENTRYPOINT")
-    if ep is not None:
-        return ep == "cli"
-    for path in glob.glob(os.path.expanduser("~/.claude/sessions/*.json")):
-        try:
-            with open(path) as f:
-                reg = json.load(f)
-        except (OSError, ValueError):
-            continue
-        if reg.get("sessionId") == sid:
-            return (reg.get("entrypoint") or "cli") == "cli"
-    return False
-
-
-def pid_alive(pid):
-    try:
-        os.kill(pid, 0)
-        return True
-    except (OSError, TypeError):
-        return False
 
 
 class SessionFile:
@@ -194,12 +153,6 @@ def track_end(d, ev, state):
             del files[:-MAX_FILES]
 
 
-def waiting_pending(d):
-    """A pending answer whose blocking hook is still alive — don't clobber it."""
-    p = d.get("pending")
-    return p if p and p.get("waiting") and pid_alive(p.get("hook_pid")) else None
-
-
 def summarize(tool, inp):
     """One line for the status row."""
     if not isinstance(inp, dict):
@@ -308,8 +261,11 @@ def status(ev):
     with SessionFile(sid) as sf:
         d = sf.data
         base(d, ev)
-        keep = waiting_pending(d)
         tool = ev.get("tool_name")
+        tuid = ev.get("tool_use_id")
+        pending = d.get("pending") or {}
+        # A prompt is answered (here or in the terminal) once its tool moves on.
+        settled = not pending.get("tool_use_id") or pending.get("tool_use_id") == tuid
 
         if name == "SessionStart":
             d["state"] = "idle"
@@ -327,17 +283,29 @@ def status(ev):
             d["turn_ended_at"] = None
             d["activity"] = []
             d["files"] = []
-        elif name == "PreToolUse":
+        elif name == "PreToolUse" and tool == "AskUserQuestion":
+            inp = ev.get("tool_input") or {}
+            d["state"] = "needs_input"
+            d["pending"] = {"id": uuid.uuid4().hex, "kind": "question", "tool_use_id": tuid,
+                            "tool_name": tool, "questions": inp.get("questions") or [],
+                            "since": time.time()}
+        elif name == "PermissionRequest":
             if tool == "AskUserQuestion":
-                return  # the blocking 'ask' hook owns this one
-            if not keep:
+                return  # already showing as a question
+            text, complete = full_request(tool, ev.get("tool_input"))
+            d["state"] = "needs_input"
+            d["pending"] = {"id": uuid.uuid4().hex, "kind": "permission", "tool_use_id": tuid,
+                            "tool_name": tool, "summary": text, "complete": complete,
+                            "since": time.time()}
+        elif name == "PreToolUse":
+            if pending.get("kind") not in ("question", "permission"):
                 d["state"] = "working"
                 d["pending"] = None
             d["tool"] = f"{tool}: {summarize(tool, ev.get('tool_input'))}"[:160]
             d.setdefault("turn_started_at", time.time())
             track_start(d, ev)
         elif name in ("PostToolUse", "PostToolUseFailure", "PermissionDenied"):
-            if not keep:
+            if settled:
                 d["state"] = "working"
                 d["pending"] = None
             d["tool"] = None
@@ -349,7 +317,7 @@ def status(ev):
         elif name == "Notification":
             kind = ev.get("notification_type") or ""
             if kind in ("permission_prompt", "agent_needs_input", "elicitation_dialog",
-                        "elicitation_url_dialog") and not keep:
+                        "elicitation_url_dialog"):
                 d["state"] = "needs_input"
                 d["message"] = ev.get("message") or "Waiting for you"
                 if not d.get("pending"):
@@ -373,84 +341,12 @@ def status(ev):
         sf.save()
 
 
-# ------------------------------------------------------------ blocking
-
-def wait_for_answer(ev, pending):
-    """Publish a pending question, wait for the app. Returns the response or None."""
-    sid = ev["session_id"]
-    pending.update(id=uuid.uuid4().hex, waiting=True, hook_pid=os.getpid())
-    with SessionFile(sid) as sf:
-        base(sf.data, ev)
-        sf.data["state"] = "needs_input"
-        sf.data["pending"] = pending
-        sf.save()
-
-    resp_path = os.path.join(RESPONSES, f"{pending['id']}.json")
-    resp = None
-    start = time.time()
+def log(msg):
     try:
-        while time.time() - start < MAX_WAIT and app_alive():
-            if os.path.exists(resp_path):
-                try:
-                    with open(resp_path) as f:
-                        resp = json.load(f)
-                    break
-                except ValueError:
-                    pass  # half-written, try again
-            time.sleep(0.25)
-    finally:
-        try:
-            os.remove(resp_path)
-        except OSError:
-            pass
-        with SessionFile(sid) as sf:
-            p = sf.data.get("pending") or {}
-            if p.get("id") == pending["id"]:
-                if resp and resp.get("decision") != "terminal":
-                    sf.data["state"] = "working"
-                    sf.data["pending"] = None
-                else:
-                    # Falls through to the normal terminal UI — still needs you.
-                    p["waiting"] = False
-                    p["kind"] = "terminal"
-                    sf.data["message"] = "Answer in the terminal"
-                    sf.data["pending"] = p
-                sf.save()
-    return resp
-
-
-def ask(ev):
-    if ev.get("tool_name") != "AskUserQuestion" or not app_alive() or not interactive(ev["session_id"]):
-        return
-    inp = ev.get("tool_input") or {}
-    questions = inp.get("questions") or []
-    resp = wait_for_answer(ev, {"kind": "question", "tool_name": "AskUserQuestion",
-                                "questions": questions})
-    if resp and resp.get("decision") == "answer":
-        print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "allow",
-            "updatedInput": {**inp, "answers": resp.get("answers") or {}},
-        }}))
-
-
-def permit(ev):
-    if not app_alive() or not interactive(ev["session_id"]):
-        return
-    tool = ev.get("tool_name") or "tool"
-    text, complete = full_request(tool, ev.get("tool_input"))
-    resp = wait_for_answer(ev, {"kind": "permission", "tool_name": tool,
-                                "summary": text, "complete": complete})
-    if not resp:
-        return
-    if resp.get("decision") == "allow" and complete:
-        decision = {"behavior": "allow"}
-    elif resp.get("decision") == "deny":
-        decision = {"behavior": "deny", "message": "The user denied this from Switchboard."}
-    else:
-        return
-    print(json.dumps({"hookSpecificOutput": {
-        "hookEventName": "PermissionRequest", "decision": decision}}))
+        with open(os.path.join(HUD, "hook-errors.log"), "a") as f:
+            f.write(f"{time.ctime()} {msg}\n")
+    except OSError:
+        pass
 
 
 def main():
@@ -459,14 +355,11 @@ def main():
         ev = json.load(sys.stdin)
         if not ev.get("session_id"):
             return
-        os.makedirs(RESPONSES, exist_ok=True)
-        {"status": status, "ask": ask, "permit": permit}[mode](ev)
+        # 'ask' / 'permit' were blocking modes in v0.3; they now just record state.
+        if mode in ("status", "ask", "permit"):
+            status(ev)
     except Exception as e:  # never break the session because of Switchboard
-        try:
-            with open(os.path.join(HUD, "hook-errors.log"), "a") as f:
-                f.write(f"{time.ctime()} {mode}: {e!r}\n")
-        except OSError:
-            pass
+        log(f"{mode}: {e!r}")
 
 
 if __name__ == "__main__":

@@ -1,8 +1,8 @@
 {
   "name": "switchboard",
   "displayName": "Switchboard companion",
-  "description": "Lets the Switchboard floating window focus the exact terminal running a Claude Code session.",
-  "version": "0.3.0",
+  "description": "Lets the Switchboard window answer, reply to, stop and jump to the Claude Code sessions running in your terminals.",
+  "version": "0.4.0",
   "publisher": "mauricejansz",
   "license": "UNLICENSED",
   "engines": { "vscode": "^1.75.0" },

@@ -21,7 +21,9 @@ import UserNotifications
 let home = FileManager.default.homeDirectoryForCurrentUser
 let registryDir = home.appendingPathComponent(".claude/sessions")
 let projectsDir = home.appendingPathComponent(".claude/projects")
-let hudDir = home.appendingPathComponent(".claude/switchboard")
+// SWITCHBOARD_HOME points the app at another state folder (layout checks with made-up sessions).
+let hudDir = ProcessInfo.processInfo.environment["SWITCHBOARD_HOME"].map { URL(fileURLWithPath: $0) }
+    ?? home.appendingPathComponent(".claude/switchboard")
 let hudSessionsDir = hudDir.appendingPathComponent("sessions")
 let responsesDir = hudDir.appendingPathComponent("responses")
 let commandsDir = hudDir.appendingPathComponent("commands")
@@ -29,15 +31,17 @@ let acksDir = hudDir.appendingPathComponent("acks")
 let extensionsDir = hudDir.appendingPathComponent("extensions")
 let heartbeatFile = hudDir.appendingPathComponent("app.alive")
 
-let panelWidth: CGFloat = 380
+/// Compact (380 pt) or Wide (480 pt), from the ✳︎ menu → Window.
+var panelWidth: CGFloat { UserDefaults.standard.bool(forKey: "wide") ? 480 : 380 }
 
 // MARK: - Theme
 
 extension Color {
     static let hudBg = Color(red: 0.06, green: 0.06, blue: 0.07)
-    static let hudRow = Color(red: 0.11, green: 0.11, blue: 0.12)
-    static let hudRowHover = Color(red: 0.15, green: 0.15, blue: 0.16)
+    static let hudRow = Color(red: 0.115, green: 0.115, blue: 0.125)
+    static let hudRowHover = Color(red: 0.145, green: 0.145, blue: 0.155)
     static let hudInset = Color.black.opacity(0.35)
+    static let hudBorder = Color.white.opacity(0.07)
     // Accent (spinner, header, primary buttons) — amber, picked in the first demo.
     static let hudOrange = Color(red: 1.0, green: 0.68, blue: 0.16)
     // "Needs your answer" — coral, so it stands out against the amber accent.
@@ -45,7 +49,11 @@ extension Color {
     static let hudGreen = Color(red: 0.35, green: 0.85, blue: 0.45)
     static let hudRed = Color(red: 1.0, green: 0.35, blue: 0.35)
     static let hudText = Color(white: 0.93)
-    static let hudDim = Color(white: 0.55)
+    // Body copy inside cards (prompts, replies, steps).
+    static let hudSecondary = Color(white: 0.80)
+    // Metadata and labels: ~6.5:1 on a card, so small text stays readable.
+    static let hudDim = Color(white: 0.63)
+    static let hudLink = Color(red: 0.56, green: 0.77, blue: 1.0)
 }
 
 // MARK: - Models
@@ -60,6 +68,7 @@ struct RegistryEntry: Decodable {
     let nameSource: String?
     let status: String?
     let statusUpdatedAt: Double?
+    let waitingFor: String?   // set by Claude Code while a prompt is open
 }
 
 struct HudOption: Decodable, Hashable {
@@ -77,7 +86,7 @@ struct HudQuestion: Decodable, Hashable {
 struct HudPending: Decodable, Hashable {
     let id: String
     let kind: String          // "permission" | "question" | "terminal"
-    let waiting: Bool?        // true while the hook is blocked waiting for us
+    let since: Double?        // when the prompt appeared
     let tool_name: String?
     let summary: String?
     let complete: Bool?       // false: request too long to show in full → no Allow
@@ -245,16 +254,18 @@ final class Store: ObservableObject {
     @Published var sessions: [SessionVM] = []
     @Published var expanded: Set<String> = []
     @Published var collapsed = false
+    @Published var wide = UserDefaults.standard.bool(forKey: "wide")
     @Published var showBackground = false
     /// Answers chosen per pending id, per question text (multi-select keeps several).
-    @Published var picks: [String: [String: Set<String>]] = [:]
+    /// Prompts answered from here, until Claude moves on.
+    @Published var sent: Set<String> = []
     /// Free-text "Other" answers per pending id, per question text.
     @Published var other: [String: [String: String]] = [:]
     /// Short feedback per session after a reply / stop ("Sent", errors).
     @Published var flash: [String: (text: String, ok: Bool)] = [:]
     @Published var composing: String?          // session id whose reply box is open
-    @Published var showFiles: Set<String> = []
-    @Published var showFull: Set<String> = []
+    /// Expanded "show more" parts, keyed "<session id>/<part>".
+    @Published var disclosed: Set<String> = []
 
     var notify = UserDefaults.standard.object(forKey: "notify") as? Bool ?? true
     var sound = UserDefaults.standard.object(forKey: "sound") as? Bool ?? true
@@ -278,19 +289,31 @@ final class Store: ObservableObject {
         for dir in [hudDir, hudSessionsDir, responsesDir, commandsDir, acksDir] {
             try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
         }
+        Store.startHeartbeat()
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.7, repeats: true) { [weak self] _ in
+        // .common: keep refreshing while you scroll, drag the window or have a menu open.
+        let t = Timer(timeInterval: 0.7, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
     }
 
-    func beat() {
-        let now = "\(Date().timeIntervalSince1970)"
-        try? now.write(to: heartbeatFile, atomically: true, encoding: .utf8)
+    /// The hooks only hold a prompt while this file is fresh. It is written from a
+    /// background queue, so a busy or tracking main thread (scrolling, dragging, an
+    /// open menu) can never make a waiting question fall through to the terminal.
+    private static var heartbeat: DispatchSourceTimer?
+    private static func startHeartbeat() {
+        let t = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "switchboard.heartbeat"))
+        t.schedule(deadline: .now(), repeating: 0.7)
+        t.setEventHandler {
+            try? "\(Date().timeIntervalSince1970)".write(to: heartbeatFile, atomically: true, encoding: .utf8)
+        }
+        t.resume()
+        heartbeat = t
     }
 
     func refresh() {
-        beat()
         let dec = JSONDecoder()
         let fm = FileManager.default
 
@@ -396,12 +419,17 @@ final class Store: ObservableObject {
         var detail = ""
         var backgroundShell = false
 
-        if let p = h?.pending, p.kind != "terminal" || h?.state == "needs_input" {
+        // A prompt dismissed in the terminal (Esc) leaves no hook event behind; Claude
+        // Code going idle after it appeared, with no prompt open, means it's gone.
+        let gone = h?.pending.map { p in
+            p.kind != "terminal" && r.waitingFor == nil && r.status == "idle" && regTime > (p.since ?? 0) + 1
+        } ?? false
+        if !gone, let p = h?.pending, p.kind != "terminal" || h?.state == "needs_input" {
             status = .needsAnswer
             detail = p.kind == "question" ? (p.questions?.first?.question ?? "Question")
                 : p.kind == "permission" ? "Allow \(p.tool_name ?? "tool")?"
                 : (h?.message ?? "Answer in the terminal")
-        } else if h?.state == "needs_input" {
+        } else if !gone, h?.state == "needs_input" {
             status = .needsAnswer
             detail = h?.message ?? "Waiting for you"
         } else {
@@ -449,7 +477,7 @@ final class Store: ObservableObject {
             id: r.sessionId, pid: r.pid, title: title, folder: folder, cwd: r.cwd,
             status: status, detail: detail,
             lastPrompt: userPrompt(h?.last_prompt), trigger: h?.trigger ?? injectedLabel(h?.last_prompt),
-            lastMessage: h?.last_message, pending: h?.pending,
+            lastMessage: h?.last_message, pending: gone ? nil : h?.pending,
             termProgram: h?.term_program,
             since: Date(timeIntervalSince1970: max(regTime, hudTime)),
             turnStart: h?.turn_started_at.map { Date(timeIntervalSince1970: $0) },
@@ -459,55 +487,48 @@ final class Store: ObservableObject {
 
     // MARK: Answers
 
-    func respond(_ pendingId: String, _ payload: [String: Any]) {
-        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
-        let url = responsesDir.appendingPathComponent("\(pendingId).json")
-        let tmp = responsesDir.appendingPathComponent(".\(pendingId).tmp")
-        try? data.write(to: tmp)
-        _ = try? FileManager.default.replaceItemAt(url, withItemAt: tmp)
-        if !FileManager.default.fileExists(atPath: url.path) { try? data.write(to: url) }
+    /// Questions and permission prompts stay in the terminal; Switchboard answers them
+    /// by pressing the same keys there. That works for one question picked from a list
+    /// (or typed as "Other") and for Allow / Deny — anything else is answered in the terminal.
+    func canAnswerHere(_ s: SessionVM, _ p: HudPending) -> Bool {
+        guard supportsTerminalCommands(s) else { return false }
+        if p.kind == "permission" { return true }
+        guard p.kind == "question", let qs = p.questions, qs.count == 1 else { return false }
+        return qs[0].multiSelect != true
     }
 
-    func toggle(_ pendingId: String, question: HudQuestion, label: String) {
-        var forPending = picks[pendingId] ?? [:]
-        var chosen = forPending[question.question] ?? []
-        if question.multiSelect == true {
-            if chosen.contains(label) { chosen.remove(label) } else { chosen.insert(label) }
-        } else {
-            chosen = [label]
+    func pick(_ s: SessionVM, _ p: HudPending, _ q: HudQuestion, index: Int) {
+        answer(s, p, ["kind": "question", "index": index, "optionCount": q.options.count],
+               label: q.options[index].label)
+    }
+
+    func pickOther(_ s: SessionVM, _ p: HudPending, _ q: HudQuestion) {
+        let text = (other[p.id]?[q.question] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        answer(s, p, ["kind": "question", "text": text, "optionCount": q.options.count], label: text)
+    }
+
+    func permit(_ s: SessionVM, _ p: HudPending, allow: Bool) {
+        answer(s, p, ["kind": "permission", "allow": allow], label: allow ? "Allowed" : "Denied")
+    }
+
+    private func answer(_ s: SessionVM, _ p: HudPending, _ payload: [String: Any], label: String) {
+        guard !sent.contains(p.id) else { return }
+        sent.insert(p.id)
+        releaseKeyboard()
+        command(s, "answer", extra: ["answer": payload]) { [weak self] ok, error in
+            guard let self else { return }
+            if !ok { self.sent.remove(p.id) }
+            let why = error?.contains("no prompt is open") == true
+                ? "That prompt isn't open in the terminal any more." : (error ?? self.unreachable(s))
+            self.show(s.id, ok ? label : why, ok)
         }
-        forPending[question.question] = chosen
-        picks[pendingId] = forPending
-        other[pendingId]?[question.question] = nil
     }
 
     func setOther(_ pendingId: String, question: HudQuestion, text: String) {
         var forPending = other[pendingId] ?? [:]
         forPending[question.question] = text
         other[pendingId] = forPending
-    }
-
-    func submitAnswers(_ p: HudPending) {
-        let qs = p.questions ?? []
-        var answers: [String: String] = [:]
-        for q in qs {
-            if let typed = other[p.id]?[q.question]?.trimmingCharacters(in: .whitespacesAndNewlines), !typed.isEmpty {
-                answers[q.question] = typed
-                continue
-            }
-            let chosen = picks[p.id]?[q.question] ?? []
-            // Keep the option order Claude gave, comma-joined for multi-select.
-            answers[q.question] = q.options.map(\.label).filter { chosen.contains($0) }.joined(separator: ", ")
-        }
-        respond(p.id, ["decision": "answer", "answers": answers])
-        releaseKeyboard()
-    }
-
-    func canSubmit(_ p: HudPending) -> Bool {
-        (p.questions ?? []).allSatisfy { q in
-            !(picks[p.id]?[q.question] ?? []).isEmpty
-                || !(other[p.id]?[q.question] ?? "").trimmingCharacters(in: .whitespaces).isEmpty
-        }
     }
 
     // MARK: Keyboard (only while you type in the window)
@@ -519,11 +540,13 @@ final class Store: ObservableObject {
     // MARK: Commands to the session's terminal (via the companion extension)
 
     /// Sends focus / reply / interrupt to the VS Code or Cursor window running the session.
-    func command(_ s: SessionVM, _ action: String, text: String? = nil, done: ((Bool) -> Void)? = nil) {
+    func command(_ s: SessionVM, _ action: String, text: String? = nil, extra: [String: Any] = [:],
+                 done: ((Bool, String?) -> Void)? = nil) {
         let id = UUID().uuidString
         var payload: [String: Any] = ["id": id, "ts": Date().timeIntervalSince1970,
                                       "pid": Int(s.pid), "action": action]
         if let text { payload["text"] = text }
+        payload.merge(extra) { a, _ in a }
         guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
         try? data.write(to: commandsDir.appendingPathComponent("\(id).json"), options: .atomic)
 
@@ -535,11 +558,11 @@ final class Store: ObservableObject {
                    let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
                     t.invalidate()
                     try? FileManager.default.removeItem(at: ack)
-                    done?(j["ok"] as? Bool ?? false)
+                    done?(j["ok"] as? Bool ?? false, j["error"] as? String)
                 } else if Date().timeIntervalSince(started) > 2 {
                     t.invalidate()
                     try? FileManager.default.removeItem(at: commandsDir.appendingPathComponent("\(id).json"))
-                    done?(false)
+                    done?(false, nil)
                 }
             }
         }
@@ -570,14 +593,14 @@ final class Store: ObservableObject {
         guard !text.isEmpty else { return }
         composing = nil
         releaseKeyboard()
-        command(s, "reply", text: text) { [weak self] ok in
+        command(s, "reply", text: text) { [weak self] ok, _ in
             guard let self else { return }
             self.show(s.id, ok ? "Sent" : self.unreachable(s), ok)
         }
     }
 
     func stop(_ s: SessionVM) {
-        command(s, "interrupt") { [weak self] ok in
+        command(s, "interrupt") { [weak self] ok, _ in
             guard let self else { return }
             self.show(s.id, ok ? "Stopped" : self.unreachable(s), ok)
         }
@@ -739,16 +762,31 @@ func closingQuestion(_ s: String) -> String? {
         .filter { !$0.isEmpty }
     guard let last = paragraphs.last, last.contains("?"), !last.hasPrefix("```") else { return nil }
     // Keep it short: from the sentence that holds the first "?" in the last paragraph.
+    // Only a "?" that ends a sentence counts, and never one inside `code` (like `=?`).
     let flat = last.replacingOccurrences(of: "\n", with: " ")
-    guard let q = flat.range(of: "?") else { return nil }
+    let fns = flat as NSString
+    let ends = (try? NSRegularExpression(pattern: "\\?(?=[*_)\"'”]*(\\s|$))"))?
+        .matches(in: flat, range: NSRange(location: 0, length: fns.length)) ?? []
+    guard let hit = ends.first(where: {
+        fns.substring(to: $0.range.location).filter { $0 == "`" }.count % 2 == 0
+    }), let q = Range(hit.range, in: flat) else { return nil }
     // The sentence starts after the last ". " or "! " — not at dots inside "v0.3.0".
     let before = String(flat[..<q.lowerBound])
     let ns = before as NSString
     let breaks = (try? NSRegularExpression(pattern: "[.!]\\s+"))?
         .matches(in: before, range: NSRange(location: 0, length: ns.length)) ?? []
-    let sentence = ((breaks.last.map { ns.substring(from: $0.range.upperBound) } ?? before) + "?")
+    // Keep closing markers right after the "?" (`**`, `)`, quotes) so formatting stays balanced.
+    let closers = String(flat[q.upperBound...].prefix { "*_)\"'”".contains($0) })
+    let sentence = ((breaks.last.map { ns.substring(from: $0.range.upperBound) } ?? before) + "?" + closers)
         .trimmingCharacters(in: .whitespaces)
     return sentence.count > 400 ? String(sentence.prefix(400)) + "…" : sentence
+}
+
+/// Blank lines removed — for short previews, so they show text, not gaps.
+func compactLines(_ s: String) -> String {
+    s.components(separatedBy: .newlines)
+        .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        .joined(separator: "\n")
 }
 
 func markdown(_ s: String) -> AttributedString {
@@ -829,7 +867,7 @@ struct Indicator: View {
             case .done:
                 Image(systemName: "checkmark.circle.fill").font(.system(size: 13)).foregroundColor(.hudGreen)
             case .idle:
-                Circle().fill(Color.hudDim.opacity(0.6)).frame(width: 7, height: 7)
+                Circle().stroke(Color.hudDim, lineWidth: 1.5).frame(width: 8, height: 8)
             }
         }
         .frame(width: 16, height: 16)
@@ -837,6 +875,26 @@ struct Indicator: View {
 }
 
 // MARK: - Controls
+
+/// Pressed and keyboard-focus states shared by every control in the window.
+struct HudPress: ButtonStyle {
+    var radius: CGFloat = 6
+    func makeBody(configuration: Configuration) -> some View {
+        PressBody(configuration: configuration, radius: radius)
+    }
+    private struct PressBody: View {
+        let configuration: Configuration
+        let radius: CGFloat
+        @Environment(\.isFocused) private var focused
+        var body: some View {
+            configuration.label
+                .opacity(configuration.isPressed ? 0.7 : 1)
+                .overlay(RoundedRectangle(cornerRadius: radius + 2)
+                    .stroke(Color.hudOrange, lineWidth: 2).padding(-2)
+                    .opacity(focused ? 1 : 0))
+        }
+    }
+}
 
 struct HudButton: View {
     let title: String
@@ -848,20 +906,70 @@ struct HudButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 4) {
-                if let icon { Image(systemName: icon).font(.system(size: 9.5, weight: .bold)) }
-                Text(title).font(.system(size: 11, weight: .semibold))
+            HStack(spacing: 5) {
+                if let icon { Image(systemName: icon).font(.system(size: 10.5, weight: .semibold)) }
+                Text(title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
             }
             .foregroundColor(primary ? .black : .hudText)
-            .padding(.horizontal, 9).padding(.vertical, 5)
+            .padding(.horizontal, 11)
+            .frame(minHeight: 28)
             .background(
                 RoundedRectangle(cornerRadius: 6)
-                    .fill(primary ? Color.hudOrange.opacity(hover ? 0.85 : 1) : Color.white.opacity(hover ? 0.14 : 0.08)))
+                    .fill(primary ? Color.hudOrange.opacity(hover ? 0.88 : 1) : Color.white.opacity(hover ? 0.13 : 0.075)))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(primary ? Color.clear : Color.white.opacity(0.09), lineWidth: 1))
+            .contentShape(RoundedRectangle(cornerRadius: 6))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(HudPress())
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.4)
         .onHover { hover = $0 }
+    }
+}
+
+/// A text-only action ("Show more", "Show all 12") — light, but clearly clickable.
+struct LinkButton: View {
+    let title: String
+    var icon: String? = nil
+    let action: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                Text(title)
+                if let icon { Image(systemName: icon).font(.system(size: 8, weight: .bold)) }
+            }
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundColor(.hudOrange)
+            .underline(hover)
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(HudPress(radius: 3))
+        .onHover { hover = $0 }
+    }
+}
+
+/// A small square icon button for the window header.
+struct IconButton: View {
+    let icon: String
+    let help: String
+    let action: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundColor(hover ? .hudText : .hudDim)
+                .frame(width: 26, height: 26)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(hover ? 0.09 : 0)))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(HudPress())
+        .onHover { hover = $0 }
+        .help(help)
+        .accessibilityLabel(help)
     }
 }
 
@@ -873,24 +981,26 @@ struct OptionChip: View {
 
     var body: some View {
         Button(action: action) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(option.label).font(.system(size: 11.5, weight: .semibold))
+            VStack(alignment: .leading, spacing: 1) {
+                Text(option.label).font(.system(size: 12, weight: .semibold))
                     .foregroundColor(selected ? .black : .hudText)
+                    .lineLimit(2)
                 if let d = option.description, !d.isEmpty {
-                    Text(d).font(.system(size: 10.5))
-                        .foregroundColor(selected ? .black.opacity(0.7) : .hudDim)
-                        .lineLimit(2)
+                    // One line keeps a long list of choices compact; the full text is on hover.
+                    WordFitText(text: d, size: 11, color: selected ? .black.opacity(0.7) : .hudDim)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 9).padding(.vertical, 6)
+            .padding(.horizontal, 10).padding(.vertical, 6)
             .background(RoundedRectangle(cornerRadius: 7).fill(
-                selected ? Color.hudOrange : Color.white.opacity(hover ? 0.12 : 0.06)))
+                selected ? Color.hudOrange : Color.white.opacity(hover ? 0.11 : 0.05)))
             .overlay(RoundedRectangle(cornerRadius: 7)
-                .stroke(selected ? Color.clear : Color.white.opacity(0.08), lineWidth: 1))
+                .stroke(selected ? Color.clear : Color.white.opacity(hover ? 0.16 : 0.09), lineWidth: 1))
+            .contentShape(RoundedRectangle(cornerRadius: 7))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(HudPress(radius: 7))
         .onHover { hover = $0 }
+        .help(option.description.map { "\(option.label): \($0)" } ?? option.label)
     }
 }
 
@@ -909,7 +1019,7 @@ struct InputField: View {
             .font(.system(size: 11.5))
             .foregroundColor(.hudText)
             .lineLimit(1...5)
-            .padding(.horizontal, 8).padding(.vertical, 6)
+            .padding(.horizontal, 9).padding(.vertical, 7)
             .background(RoundedRectangle(cornerRadius: 6).fill(Color.hudInset))
             .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.hudOrange.opacity(focused ? 0.6 : 0.2), lineWidth: 1))
             .focused($focused)
@@ -929,22 +1039,16 @@ struct PendingView: View {
     @EnvironmentObject var store: Store
     let session: SessionVM
     let pending: HudPending
-    @State private var typingOther: Set<String> = []
+    @State private var typingOther = false
+
+    var here: Bool { store.canAnswerHere(session, pending) }
+    var sent: Bool { store.sent.contains(pending.id) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if pending.kind == "question", let qs = pending.questions {
-                ForEach(qs, id: \.self) { q in question(q, single: qs.count == 1) }
-                HStack(spacing: 6) {
-                    if qs.count > 1 || qs.contains(where: { $0.multiSelect == true }) || !typingOther.isEmpty {
-                        HudButton(title: "Send", primary: true, enabled: store.canSubmit(pending)) {
-                            store.submitAnswers(pending)
-                        }
-                    }
-                    HudButton(title: "Answer in terminal") {
-                        store.respond(pending.id, ["decision": "terminal"]); store.open(session)
-                    }
-                }
+                ForEach(qs, id: \.self) { q in question(q, live: here && !sent) }
+                footer
             } else if pending.kind == "permission" {
                 Text("Claude wants to use \(pending.tool_name ?? "a tool")")
                     .font(.system(size: 12)).foregroundColor(.hudText)
@@ -963,25 +1067,42 @@ struct PendingView: View {
                     .background(RoundedRectangle(cornerRadius: 6).fill(Color.hudInset))
                 }
                 if pending.complete == false {
-                    Text("Too long to show in full here — review it in the terminal.")
+                    Text("Too long to show in full here. Review it in the terminal.")
                         .font(.system(size: 10.5)).foregroundColor(.hudAmber)
                 }
-                HStack(spacing: 6) {
-                    if pending.complete != false {
-                        HudButton(title: "Allow", primary: true) { store.respond(pending.id, ["decision": "allow"]) }
-                    }
-                    HudButton(title: "Deny") { store.respond(pending.id, ["decision": "deny"]) }
-                    HudButton(title: "Terminal") {
-                        store.respond(pending.id, ["decision": "terminal"]); store.open(session)
+                if here && !sent {
+                    HStack(spacing: 6) {
+                        if pending.complete != false {
+                            HudButton(title: "Allow", primary: true) { store.permit(session, pending, allow: true) }
+                        }
+                        HudButton(title: "Deny") { store.permit(session, pending, allow: false) }
                     }
                 }
+                footer
             } else {
                 Text(session.detail).font(.system(size: 12)).foregroundColor(.hudText)
             }
         }
     }
 
-    func question(_ q: HudQuestion, single: Bool) -> some View {
+    /// The prompt is in the terminal too; say where it can be answered.
+    var footer: some View {
+        HStack(spacing: 6) {
+            Image(systemName: sent ? "paperplane.fill" : "terminal")
+                .font(.system(size: 9.5)).foregroundColor(.hudDim)
+            Text(sent ? "Sent. Waiting for Claude to continue…"
+                 : here ? "Also open in the terminal. Answer in either place."
+                 : "Answer this one in the terminal.")
+                .font(.system(size: 11)).foregroundColor(.hudDim)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            if !here {
+                HudButton(title: "Open terminal", icon: "arrow.up.forward.app") { store.open(session) }
+            }
+        }
+    }
+
+    func question(_ q: HudQuestion, live: Bool) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 if let h = q.header, !h.isEmpty {
@@ -996,27 +1117,28 @@ struct PendingView: View {
             }
             Text(q.question).font(.system(size: 12, weight: .medium)).foregroundColor(.hudText)
                 .fixedSize(horizontal: false, vertical: true)
-            ForEach(q.options, id: \.self) { o in
-                OptionChip(option: o, selected: store.picks[pending.id]?[q.question]?.contains(o.label) ?? false) {
-                    typingOther.remove(q.question)
-                    store.toggle(pending.id, question: q, label: o.label)
-                    // A single single-select question answers on one click.
-                    if single && q.multiSelect != true { store.submitAnswers(pending) }
+            ForEach(Array(q.options.enumerated()), id: \.offset) { i, o in
+                OptionChip(option: o, selected: false) {
+                    typingOther = false
+                    store.pick(session, pending, q, index: i)
                 }
+                .allowsHitTesting(live)
             }
-            if typingOther.contains(q.question) {
-                InputField(placeholder: "Your own answer…",
-                           text: Binding(get: { store.other[pending.id]?[q.question] ?? "" },
-                                         set: { store.setOther(pending.id, question: q, text: $0) }),
-                           onSubmit: { if store.canSubmit(pending) { store.submitAnswers(pending) } },
-                           onCancel: { typingOther.remove(q.question); store.releaseKeyboard() })
-            } else {
-                OptionChip(option: HudOption(label: "Other…", description: "Type your own answer"), selected: false) {
-                    typingOther.insert(q.question)
-                    store.picks[pending.id]?[q.question] = nil
+            if live {
+                if typingOther {
+                    InputField(placeholder: "Your own answer…",
+                               text: Binding(get: { store.other[pending.id]?[q.question] ?? "" },
+                                             set: { store.setOther(pending.id, question: q, text: $0) }),
+                               onSubmit: { store.pickOther(session, pending, q) },
+                               onCancel: { typingOther = false; store.releaseKeyboard() })
+                } else {
+                    OptionChip(option: HudOption(label: "Other…", description: "Type your own answer"), selected: false) {
+                        typingOther = true
+                    }
                 }
             }
         }
+        .opacity(live || !here ? 1 : 0.55)
     }
 }
 
@@ -1042,23 +1164,32 @@ struct StepRow: View {
 
     var body: some View {
         HStack(spacing: 7) {
-            Image(systemName: icon).font(.system(size: 9.5)).foregroundColor(.hudDim).frame(width: 13)
-            Text(step.label).font(.system(size: 10.5))
-                .foregroundColor(step.state == "failed" || step.state == "denied" ? .hudRed : .hudText.opacity(0.85))
+            Image(systemName: icon).font(.system(size: 10.5)).foregroundColor(.hudDim).frame(width: 15)
+            Text(step.label).font(.system(size: 11.5))
+                .foregroundColor(step.state == "failed" || step.state == "denied" ? .hudRed : .hudSecondary)
                 .lineLimit(1).truncationMode(.middle)
-            Spacer(minLength: 4)
-            switch step.state {
-            case "running": Spinner(size: 9)
-            case "failed": Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundColor(.hudRed)
-            case "denied": Text("denied").font(.system(size: 9.5)).foregroundColor(.hudRed)
-            default:
-                if let d = step.dur, d >= 1 {
-                    Text(duration(d)).font(.system(size: 9.5, design: .monospaced)).foregroundColor(.hudDim)
-                } else {
-                    Image(systemName: "checkmark").font(.system(size: 8.5, weight: .bold)).foregroundColor(.hudGreen.opacity(0.8))
+                .help(step.label)
+            Spacer(minLength: 6)
+            Group {
+                switch step.state {
+                case "running": Spinner(size: 9)
+                case "failed":
+                    Label("Failed", systemImage: "xmark").labelStyle(.titleAndIcon)
+                        .font(.system(size: 10, weight: .medium)).foregroundColor(.hudRed)
+                case "denied":
+                    Label("Denied", systemImage: "hand.raised").labelStyle(.titleAndIcon)
+                        .font(.system(size: 10, weight: .medium)).foregroundColor(.hudRed)
+                default:
+                    if let d = step.dur, d >= 1 {
+                        Text(duration(d)).font(.system(size: 10.5)).monospacedDigit().foregroundColor(.hudDim)
+                    } else {
+                        Image(systemName: "checkmark").font(.system(size: 9, weight: .bold)).foregroundColor(.hudGreen)
+                    }
                 }
             }
+            .frame(minWidth: 16, alignment: .trailing)
         }
+        .frame(minHeight: 18)
     }
 }
 
@@ -1076,16 +1207,145 @@ struct TaskBar: View {
     }
 }
 
+/// Section heading (sentence case), with an optional count or action on the right.
 struct SectionLabel: View {
     let text: String
     var trailing: String? = nil
+    var color: Color = .hudDim
+    var action: (title: String, run: () -> Void)? = nil
+
     var body: some View {
-        HStack {
-            Text(text).font(.system(size: 8.5, weight: .bold)).foregroundColor(.hudDim)
-            Spacer()
-            if let trailing { Text(trailing).font(.system(size: 9, design: .monospaced)).foregroundColor(.hudDim) }
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(text).font(.system(size: 11, weight: .semibold)).foregroundColor(color)
+            if let trailing {
+                Text(trailing).font(.system(size: 10.5)).monospacedDigit().foregroundColor(.hudDim)
+            }
+            Spacer(minLength: 4)
+            if let action { LinkButton(title: action.title, action: action.run) }
+        }
+        .frame(minHeight: 16)
+    }
+}
+
+/// One line of text cut at a word boundary (never mid-word), filling the width it is given.
+struct WordFitText: View {
+    let text: String
+    var size: CGFloat = 11
+    var color: Color = .hudDim
+    /// Shown before the text (e.g. "  ·  ") — and dropped with it when nothing fits.
+    var prefix = ""
+
+    var body: some View {
+        GeometryReader { g in
+            let font = NSFont.systemFont(ofSize: size)
+            let pw = (prefix as NSString).size(withAttributes: [.font: font]).width
+            let fitted = Self.fit(text, width: g.size.width - pw, size: size)
+            Text(fitted.isEmpty ? "" : prefix + fitted)
+                .font(.system(size: size)).foregroundColor(color).lineLimit(1)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        }
+        .frame(height: ceil(size * 1.3))
+        .help(text)
+    }
+
+    static func fit(_ text: String, width: CGFloat, size: CGFloat) -> String {
+        let font = NSFont.systemFont(ofSize: size)
+        func w(_ s: String) -> CGFloat { (s as NSString).size(withAttributes: [.font: font]).width }
+        let flat = text.split(whereSeparator: \.isNewline).joined(separator: " ")
+        if w(flat) <= width { return flat }
+        var out = ""
+        for word in flat.split(separator: " ") {
+            let next = out.isEmpty ? String(word) : out + " " + word
+            if w(next + "…") > width { break }
+            out = next
+        }
+        while let last = out.last, ",;:-–—(".contains(last) { out.removeLast() }
+        return out.isEmpty ? "" : out + "…"
+    }
+}
+
+/// A prompt split into what you typed, attached images and pasted blocks — so the
+/// preview reads like your words, not like `<pasted_content …>` markup.
+struct PromptParts {
+    var text = ""
+    var images: [String] = []
+    var pastes: [String] = []
+
+    init(_ raw: String) {
+        let ns = raw as NSString
+        var typed = ""
+        var last = 0
+        let paste = try? NSRegularExpression(pattern: "<pasted_content[^>]*>([\\s\\S]*?)(?:</pasted_content[^>]*>|$)")
+        for m in paste?.matches(in: raw, range: NSRange(location: 0, length: ns.length)) ?? [] {
+            typed += ns.substring(with: NSRange(location: last, length: m.range.location - last))
+            let body = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !body.isEmpty { pastes.append(body) }
+            last = m.range.location + m.range.length
+        }
+        typed += ns.substring(from: last)
+        let tns = typed as NSString
+        let image = try? NSRegularExpression(pattern: "\\[Image #(\\d+)\\]")
+        for m in image?.matches(in: typed, range: NSRange(location: 0, length: tns.length)) ?? [] {
+            images.append("Image #" + tns.substring(with: m.range(at: 1)))
+        }
+        text = (image?.stringByReplacingMatches(in: typed, range: NSRange(location: 0, length: tns.length),
+                                                withTemplate: "") ?? typed)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// Lays chips out left to right, wrapping onto new lines.
+struct FlowLayout: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxW = proposal.width ?? .infinity
+        var x: CGFloat = 0, y: CGFloat = 0, rowH: CGFloat = 0, widest: CGFloat = 0
+        for v in subviews {
+            let sz = v.sizeThatFits(.unspecified)
+            if x > 0 && x + sz.width > maxW { y += rowH + spacing; x = 0; rowH = 0 }
+            x += sz.width + spacing
+            rowH = max(rowH, sz.height)
+            widest = max(widest, x - spacing)
+        }
+        return CGSize(width: min(widest, maxW), height: y + rowH)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX, y = bounds.minY, rowH: CGFloat = 0
+        for v in subviews {
+            let sz = v.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + sz.width > bounds.maxX { y += rowH + spacing; x = bounds.minX; rowH = 0 }
+            v.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(sz))
+            x += sz.width + spacing
+            rowH = max(rowH, sz.height)
         }
     }
+}
+
+/// An attachment in a prompt: an image, or pasted text you can open.
+struct AttachmentChip: View {
+    let icon: String
+    let title: String
+    var open: Bool? = nil
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon).font(.system(size: 10))
+            Text(title).font(.system(size: 11, weight: .medium)).lineLimit(1)
+            if let open { Image(systemName: open ? "chevron.up" : "chevron.down").font(.system(size: 8, weight: .bold)) }
+        }
+        .foregroundColor(.hudSecondary)
+        .padding(.horizontal, 7)
+        .frame(minHeight: 22)
+        .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.07)))
+        .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.white.opacity(0.1), lineWidth: 1))
+    }
+}
+
+func agoLabel(_ d: Date) -> String {
+    let a = ago(d)
+    return a == "now" ? "just now" : "\(a) ago"
 }
 
 struct SessionRow: View {
@@ -1094,29 +1354,81 @@ struct SessionRow: View {
     @State private var hover = false
     @State private var draft = ""
 
+    /// Details line up under the title, past the status indicator.
+    static let indent: CGFloat = 26
+
     var isOpen: Bool { store.expanded.contains(s.id) }
 
+    func shown(_ part: String) -> Bool { store.disclosed.contains("\(s.id)/\(part)") }
+    func flip(_ part: String) {
+        let k = "\(s.id)/\(part)"
+        if store.disclosed.contains(k) { store.disclosed.remove(k) } else { store.disclosed.insert(k) }
+    }
+
+    /// Running: how long this turn has taken so far. Otherwise: how long ago it last did something.
+    var running: Bool {
+        (s.status == .working || s.status == .shell || s.status == .needsAnswer) && s.turnStart != nil && s.turnEnd == nil
+    }
+
     var timeLabel: String {
+        if running, let start = s.turnStart { return duration(Date().timeIntervalSince(start)) }
+        return agoLabel(s.turnEnd ?? s.since)
+    }
+
+    var timeHelp: String {
+        running ? "Running for \(timeLabel)" : "Last activity \(timeLabel)"
+    }
+
+    var statusText: String { s.status.label }
+
+    /// How long the finished turn took.
+    var took: String? {
+        guard s.status == .done, let a = s.turnStart, let b = s.turnEnd, b > a else { return nil }
+        return duration(b.timeIntervalSince(a))
+    }
+
+    var statusColor: Color {
         switch s.status {
-        case .working, .shell, .needsAnswer:
-            if let start = s.turnStart, s.turnEnd == nil { return duration(Date().timeIntervalSince(start)) }
-            return ago(s.since)
-        default:
-            return ago(s.turnEnd ?? s.since)
+        case .needsAnswer: return .hudAmber
+        case .working, .shell: return .hudOrange
+        case .done: return .hudGreen
+        case .idle: return .hudDim
         }
     }
 
-    var subtitle: String {
-        var parts = [s.folder]
-        if s.status == .done, let a = s.turnStart, let b = s.turnEnd, b > a {
-            parts.append("Done in \(duration(b.timeIntervalSince(a)))")
-        } else if s.status != .needsAnswer {
-            parts.append(s.status.label)
+    static let dot = Text("  ·  ").foregroundColor(.hudDim.opacity(0.7))
+
+    /// Folder · status (in words and colour) · how long it took · extras.
+    var facts: Text {
+        var t = Text(s.folder).foregroundColor(.hudDim)
+            + Self.dot + Text(statusText).foregroundColor(statusColor).fontWeight(.medium)
+        if let took {
+            t = t + Self.dot + Text(Image(systemName: "stopwatch")).foregroundColor(.hudDim)
+                + Text(" \(took)").foregroundColor(.hudDim)
         }
-        if s.backgroundShell { parts.append("shell running") }
-        if !s.tasks.isEmpty && s.tasksDone < s.tasks.count { parts.append("\(s.tasksDone)/\(s.tasks.count)") }
-        parts.append(s.detail)
-        return parts.joined(separator: " · ")
+        if s.backgroundShell { t = t + Self.dot + Text("Shell running").foregroundColor(.hudDim) }
+        if !s.tasks.isEmpty && s.tasksDone < s.tasks.count {
+            t = t + Self.dot + Text("\(s.tasksDone)/\(s.tasks.count) tasks").foregroundColor(.hudDim)
+        }
+        return t
+    }
+
+    /// The facts, then — only while collapsed, since the open card shows it in full —
+    /// what it's on, cut at a word boundary to fit.
+    var subtitle: some View {
+        // Whole facts if they fit (then the preview gets what's left); otherwise just
+        // folder and status — never a fact cut in half.
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 0) {
+                facts.font(.system(size: 11)).lineLimit(1).fixedSize()
+                if !isOpen && !s.detail.isEmpty && s.detail != statusText {
+                    WordFitText(text: s.detail, size: 11, prefix: "  ·  ")
+                }
+            }
+            (Text(s.folder).foregroundColor(.hudDim) + Self.dot
+                + Text(statusText).foregroundColor(statusColor).fontWeight(.medium))
+                .font(.system(size: 11)).lineLimit(1)
+        }
     }
 
     var body: some View {
@@ -1124,46 +1436,51 @@ struct SessionRow: View {
             header
             if isOpen { details }
         }
-        .background(RoundedRectangle(cornerRadius: 9).fill(hover ? Color.hudRowHover : Color.hudRow))
-        .overlay(RoundedRectangle(cornerRadius: 9)
-            .stroke(s.status == .needsAnswer ? Color.hudAmber.opacity(0.55) : Color.clear, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 10).fill(hover && !isOpen ? Color.hudRowHover : Color.hudRow))
+        .overlay(RoundedRectangle(cornerRadius: 10)
+            .stroke(s.status == .needsAnswer ? Color.hudAmber.opacity(0.6) : Color.hudBorder, lineWidth: 1))
         .onHover { hover = $0 }
     }
 
     var header: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 9) {
-                Indicator(status: s.status)
-                VStack(alignment: .leading, spacing: 1.5) {
-                    Text(s.title).font(.system(size: 12, weight: .semibold)).foregroundColor(.hudText).lineLimit(1)
-                    Text(subtitle)
-                        .font(.system(size: 10.5))
-                        .foregroundColor(s.status == .needsAnswer ? .hudAmber : .hudDim)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 4)
-                Text(timeLabel).font(.system(size: 10, design: .monospaced))
-                    .foregroundColor(s.status == .working ? .hudOrange.opacity(0.9) : .hudDim)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .bold)).foregroundColor(.hudDim)
-                    .rotationEffect(.degrees(isOpen ? 90 : 0))
-            }
-            if !s.tasks.isEmpty && s.tasksDone < s.tasks.count {
-                TaskBar(done: s.tasksDone, total: s.tasks.count).padding(.leading, 25)
-            }
-        }
-        .padding(.horizontal, 10).padding(.vertical, 8)
-        .contentShape(Rectangle())
-        .onTapGesture {
+        Button {
             withAnimation(.easeInOut(duration: 0.15)) {
                 if isOpen { store.expanded.remove(s.id) } else { store.expanded.insert(s.id) }
             }
+        } label: {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(alignment: .center, spacing: 10) {
+                    Indicator(status: s.status)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(s.title).font(.system(size: 13, weight: .semibold)).foregroundColor(.hudText)
+                            .lineLimit(1)
+                        subtitle
+                    }
+                    Spacer(minLength: 6)
+                    Text(timeLabel).font(.system(size: 11)).monospacedDigit()
+                        .foregroundColor(running && s.status != .needsAnswer ? .hudOrange : .hudDim)
+                        .fixedSize()
+                        .help(timeHelp)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold)).foregroundColor(.hudDim)
+                        .rotationEffect(.degrees(isOpen ? 90 : 0))
+                        .frame(width: 10)
+                }
+                if !s.tasks.isEmpty && s.tasksDone < s.tasks.count {
+                    TaskBar(done: s.tasksDone, total: s.tasks.count).padding(.leading, Self.indent)
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 9)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(HudPress(radius: 10))
+        .help(isOpen ? "Collapse" : "Expand")
+        .accessibilityLabel("\(s.title), \(statusText), \(timeHelp)")
     }
 
     /// Same sections, same order, for every session.
     var details: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 14) {
             you
             now
             if !s.tasks.isEmpty { tasks }
@@ -1171,26 +1488,79 @@ struct SessionRow: View {
             if !s.files.isEmpty { files }
             if store.composing == s.id { composer }
             if let f = store.flash[s.id] {
-                Text(f.text).font(.system(size: 10.5)).foregroundColor(f.ok ? .hudGreen : .hudAmber)
+                Label(f.text, systemImage: f.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .font(.system(size: 11)).foregroundColor(f.ok ? .hudGreen : .hudAmber)
                     .fixedSize(horizontal: false, vertical: true)
             }
             actions
         }
-        .padding(.horizontal, 10).padding(.bottom, 10)
+        .padding(.leading, 12 + Self.indent).padding(.trailing, 12)
+        .padding(.top, 10).padding(.bottom, 12)
+        .overlay(alignment: .top) {
+            Rectangle().fill(Color.hudBorder).frame(height: 1).padding(.horizontal, 12)
+        }
     }
 
     var you: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            SectionLabel(text: "YOU")
+        VStack(alignment: .leading, spacing: 4) {
             if let p = s.lastPrompt {
-                Text(p).font(.system(size: 11)).foregroundColor(.hudText.opacity(0.9))
-                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                let parts = PromptParts(p)
+                let full = shown("prompt")
+                let long = parts.text.count > 160 || parts.text.filter { $0 == "\n" }.count >= 3
+                SectionLabel(text: "Your prompt")
+                if !parts.text.isEmpty {
+                    // Collapsed, blank lines would eat the preview; expanded, it's exactly as typed.
+                    Text(full ? parts.text : compactLines(parts.text)).font(.system(size: 12)).foregroundColor(.hudSecondary)
+                        .textSelection(.enabled)
+                        .lineLimit(full ? nil : 3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if long {
+                        LinkButton(title: full ? "Show less" : "Show more", icon: full ? "chevron.up" : "chevron.down") {
+                            flip("prompt")
+                        }
+                    }
+                }
+                if !parts.images.isEmpty || !parts.pastes.isEmpty {
+                    FlowLayout(spacing: 6) {
+                        ForEach(parts.images, id: \.self) { name in
+                            AttachmentChip(icon: "photo", title: name)
+                                .help("Attached image. Open the terminal to see it.")
+                        }
+                        ForEach(Array(parts.pastes.enumerated()), id: \.offset) { n, text in
+                            let lines = text.split(whereSeparator: \.isNewline).count
+                            Button { flip("paste\(n)") } label: {
+                                AttachmentChip(icon: "doc.on.clipboard",
+                                               title: "Pasted text · \(lines) line\(lines == 1 ? "" : "s")",
+                                               open: shown("paste\(n)"))
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(HudPress(radius: 5))
+                            .help(shown("paste\(n)") ? "Hide the pasted text" : "Show the pasted text")
+                        }
+                    }
+                    ForEach(Array(parts.pastes.enumerated()), id: \.offset) { n, text in
+                        if shown("paste\(n)") {
+                            ScrollView(.vertical) {
+                                Text(text).font(.system(size: 12)).foregroundColor(.hudSecondary)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .padding(8)
+                            }
+                            .frame(maxHeight: 220)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(Color.hudInset))
+                        }
+                    }
+                }
             } else {
-                Text("No prompt yet").font(.system(size: 11)).foregroundColor(.hudDim)
+                SectionLabel(text: "Your prompt")
+                Text("No prompt yet").font(.system(size: 12)).foregroundColor(.hudDim)
             }
             if let t = s.trigger {
                 Label(t, systemImage: "arrow.triangle.2.circlepath")
-                    .font(.system(size: 10)).foregroundColor(.hudDim)
+                    .font(.system(size: 11)).foregroundColor(.hudDim)
             }
         }
     }
@@ -1198,73 +1568,86 @@ struct SessionRow: View {
     @ViewBuilder var now: some View {
         switch s.status {
         case .needsAnswer:
-            VStack(alignment: .leading, spacing: 4) {
-                SectionLabel(text: "NEEDS YOU")
+            VStack(alignment: .leading, spacing: 6) {
+                SectionLabel(text: "Needs your answer", color: .hudAmber)
                 if let p = s.pending { PendingView(session: s, pending: p) } else {
-                    Text(s.detail).font(.system(size: 11)).foregroundColor(.hudText)
+                    Text(s.detail).font(.system(size: 12)).foregroundColor(.hudText)
                 }
             }
         case .working, .shell:
-            VStack(alignment: .leading, spacing: 3) {
-                SectionLabel(text: "NOW")
-                HStack(spacing: 7) {
+            VStack(alignment: .leading, spacing: 4) {
+                SectionLabel(text: "Now")
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
                     Spinner(size: 9)
-                    Text(s.detail).font(.system(size: 11)).foregroundColor(.hudText.opacity(0.9)).lineLimit(2)
+                    Text(s.detail).font(.system(size: 12)).foregroundColor(.hudSecondary)
+                        .lineLimit(2).fixedSize(horizontal: false, vertical: true)
                 }
             }
             // What you'd be replying to.
             if let m = s.lastMessage, !m.isEmpty {
-                VStack(alignment: .leading, spacing: 3) {
-                    SectionLabel(text: "CLAUDE'S LAST REPLY")
+                VStack(alignment: .leading, spacing: 5) {
+                    lastReplyLabel(m, lines: store.composing == s.id ? 7 : 3, title: "Last reply")
                     lastReply(m, lines: store.composing == s.id ? 7 : 3)
                 }
             }
         case .done, .idle:
-            VStack(alignment: .leading, spacing: 3) {
-                SectionLabel(text: "RESULT")
+            VStack(alignment: .leading, spacing: 5) {
                 if let m = s.lastMessage, !m.isEmpty {
+                    lastReplyLabel(m, lines: 7, title: "Result")
                     lastReply(m, lines: 7)
                 } else {
-                    Text("Waiting for a prompt").font(.system(size: 11)).foregroundColor(.hudDim)
+                    SectionLabel(text: "Result")
+                    Text("Waiting for a prompt").font(.system(size: 12)).foregroundColor(.hudDim)
                 }
             }
         }
     }
 
-    /// Claude's reply, formatted; the first `lines` lines with "Show more".
+    func isLong(_ m: String, lines: Int) -> Bool {
+        m.count > lines * 60 || m.filter { $0 == "\n" }.count >= lines
+    }
+
+    func lastReplyLabel(_ m: String, lines: Int, title: String) -> some View {
+        SectionLabel(text: title)
+    }
+
+    /// Claude's reply, formatted; the first `lines` lines unless expanded.
     /// A question at the end — what you'd reply to — is pulled out on top.
     @ViewBuilder func lastReply(_ m: String, lines: Int) -> some View {
         if let q = closingQuestion(m) {
             HStack(alignment: .top, spacing: 7) {
                 Image(systemName: "questionmark.bubble.fill").font(.system(size: 11)).foregroundColor(.hudOrange)
-                Text(markdown(q)).font(.system(size: 11.5, weight: .medium)).foregroundColor(.hudText)
+                Text(markdown(q)).font(.system(size: 12, weight: .medium)).foregroundColor(.hudText)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(8)
-            .background(RoundedRectangle(cornerRadius: 7).fill(Color.hudOrange.opacity(0.10)))
-            .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.hudOrange.opacity(0.35), lineWidth: 1))
+            .padding(.horizontal, 9).padding(.vertical, 8)
+            .background(RoundedRectangle(cornerRadius: 7).fill(Color.hudOrange.opacity(0.09)))
+            .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.hudOrange.opacity(0.3), lineWidth: 1))
         }
-        let full = store.showFull.contains(s.id)
-        let long = m.count > lines * 60 || m.filter { $0 == "\n" }.count >= lines
-        Text(replyText(m)).font(.system(size: 11)).foregroundColor(.hudText.opacity(0.9))
+        let full = shown("reply")
+        Text(replyText(m)).font(.system(size: 12)).foregroundColor(.hudSecondary)
+            .lineSpacing(1.5)
             .textSelection(.enabled)
+            .tint(.hudLink)
             .lineLimit(full ? nil : lines)
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
-        if long {
-            Button(full ? "Show less" : "Show more") {
-                if full { store.showFull.remove(s.id) } else { store.showFull.insert(s.id) }
+        if isLong(m, lines: lines) {
+            LinkButton(title: full ? "Show less" : "Show more", icon: full ? "chevron.up" : "chevron.down") {
+                flip("reply")
             }
-            .buttonStyle(.plain).font(.system(size: 10, weight: .semibold)).foregroundColor(.hudOrange)
         }
     }
 
     var tasks: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            SectionLabel(text: "TASKS", trailing: "\(s.tasksDone)/\(s.tasks.count)")
-            ForEach(s.tasks.prefix(10), id: \.self) { t in
+        let all = shown("tasks")
+        let list = all ? Array(s.tasks) : Array(s.tasks.prefix(6))
+        return VStack(alignment: .leading, spacing: 5) {
+            SectionLabel(text: "Tasks", trailing: "\(s.tasksDone)/\(s.tasks.count)",
+                         action: s.tasks.count > 6 ? (all ? "Show fewer" : "Show all \(s.tasks.count)", { flip("tasks") }) : nil)
+            ForEach(list, id: \.self) { t in
                 HStack(spacing: 7) {
                     Group {
                         switch t.status {
@@ -1273,57 +1656,53 @@ struct SessionRow: View {
                         default: Image(systemName: "circle").foregroundColor(.hudDim)
                         }
                     }
-                    .font(.system(size: 10)).frame(width: 13)
+                    .font(.system(size: 10.5)).frame(width: 14)
                     Text(t.status == "in_progress" ? (t.active ?? t.subject) : t.subject)
-                        .font(.system(size: 10.5))
-                        .foregroundColor(t.status == "completed" ? .hudDim : .hudText.opacity(0.9))
+                        .font(.system(size: 11.5))
+                        .foregroundColor(t.status == "completed" ? .hudDim : .hudSecondary)
                         .strikethrough(t.status == "completed", color: .hudDim)
                         .lineLimit(1)
+                        .help(t.subject)
                 }
-            }
-            if s.tasks.count > 10 {
-                Text("+ \(s.tasks.count - 10) more").font(.system(size: 9.5)).foregroundColor(.hudDim)
+                .frame(minHeight: 18)
             }
         }
     }
 
     var activity: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            SectionLabel(text: "ACTIVITY", trailing: s.activity.count > 5 ? "last 5 of \(s.activity.count)" : nil)
+        let all = shown("activity")
+        let steps = all ? s.activity : Array(s.activity.suffix(5))
+        return VStack(alignment: .leading, spacing: 3) {
+            SectionLabel(text: "Activity",
+                         trailing: s.activity.count > 5 && !all ? "Last 5 of \(s.activity.count)" : nil,
+                         action: s.activity.count > 5 ? (all ? "Show fewer" : "Show all", { flip("activity") }) : nil)
             if s.activity.isEmpty {
-                Text("No steps yet this turn").font(.system(size: 10.5)).foregroundColor(.hudDim)
+                Text("No steps yet this turn").font(.system(size: 11.5)).foregroundColor(.hudDim)
             } else {
-                ForEach(Array(s.activity.suffix(5).enumerated()), id: \.offset) { _, step in StepRow(step: step) }
+                ForEach(Array(steps.enumerated()), id: \.offset) { _, step in StepRow(step: step) }
             }
         }
     }
 
     var files: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Button {
-                if store.showFiles.contains(s.id) { store.showFiles.remove(s.id) } else { store.showFiles.insert(s.id) }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "doc.on.doc").font(.system(size: 9.5))
-                    Text("\(s.files.count) file\(s.files.count == 1 ? "" : "s") changed").font(.system(size: 10.5))
-                    Image(systemName: store.showFiles.contains(s.id) ? "chevron.up" : "chevron.down").font(.system(size: 8))
-                }
-                .foregroundColor(.hudDim)
-            }
-            .buttonStyle(.plain)
-            if store.showFiles.contains(s.id) {
+        let open = shown("files")
+        return VStack(alignment: .leading, spacing: 4) {
+            SectionLabel(text: "Files changed", trailing: "\(s.files.count)",
+                         action: (open ? "Hide" : "Show", { flip("files") }))
+            if open {
                 ForEach(s.files, id: \.self) { f in
                     Text(f.hasPrefix(s.cwd + "/") ? String(f.dropFirst(s.cwd.count + 1)) : f.replacingOccurrences(of: home.path, with: "~"))
-                        .font(.system(size: 10, design: .monospaced)).foregroundColor(.hudText.opacity(0.8))
+                        .font(.system(size: 11, design: .monospaced)).foregroundColor(.hudSecondary)
                         .lineLimit(1).truncationMode(.head)
+                        .help(f)
                 }
             }
         }
     }
 
     var composer: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            InputField(placeholder: s.status == .working ? "Message (queued until Claude is ready)…" : "Reply to Claude…",
+        VStack(alignment: .leading, spacing: 6) {
+            InputField(placeholder: s.status == .working ? "Message (sent when Claude is ready)…" : "Reply to Claude…",
                        text: $draft,
                        onSubmit: { store.reply(s, draft); draft = "" },
                        onCancel: { store.composing = nil; store.releaseKeyboard() })
@@ -1332,8 +1711,9 @@ struct SessionRow: View {
                     store.reply(s, draft); draft = ""
                 }
                 HudButton(title: "Cancel") { store.composing = nil; store.releaseKeyboard() }
-                Spacer()
-                Text("↩ send · esc cancel").font(.system(size: 9)).foregroundColor(.hudDim)
+                Spacer(minLength: 4)
+                Text("Return to send · Esc to cancel").font(.system(size: 10.5)).foregroundColor(.hudDim)
+                    .lineLimit(1).minimumScaleFactor(0.85)
             }
         }
     }
@@ -1353,7 +1733,7 @@ struct SessionRow: View {
             }
             HudButton(title: store.host(for: s.pid)?.name ?? "Terminal", icon: "arrow.up.forward.app") { store.open(s) }
                 .help("Open the terminal running this session")
-            Spacer()
+            Spacer(minLength: 0)
         }
     }
 }
@@ -1367,68 +1747,93 @@ struct HudView: View {
          store.sessions.filter { $0.status == .done }.count)
     }
 
+    /// Never taller than the screen it's on, so the bottom can't be cut off.
+    var listMaxHeight: CGFloat {
+        let screen = NSScreen.main?.visibleFrame.height ?? 900
+        return max(240, min(640, screen - 140))
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             header
             if !store.collapsed {
                 if store.sessions.isEmpty {
-                    Text("No Claude sessions running")
-                        .font(.system(size: 11)).foregroundColor(.hudDim)
-                        .frame(maxWidth: .infinity).padding(.vertical, 14)
+                    VStack(spacing: 4) {
+                        Text("No Claude sessions running").font(.system(size: 12, weight: .medium)).foregroundColor(.hudSecondary)
+                        Text("Start Claude Code in a terminal and it shows up here.")
+                            .font(.system(size: 11)).foregroundColor(.hudDim)
+                    }
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity).padding(.vertical, 18)
                 } else {
                     ScrollView(.vertical, showsIndicators: false) {
                         VStack(spacing: 6) {
                             ForEach(store.sessions) { SessionRow(s: $0) }
                         }
                     }
-                    .frame(maxHeight: 620)
+                    .frame(maxHeight: listMaxHeight)
                     .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
         .padding(10)
-        .frame(width: panelWidth)
+        .frame(width: store.wide ? 480 : 380)
         .background(DragHandle())
         .background(
             RoundedRectangle(cornerRadius: 14).fill(Color.hudBg)
-                .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.hudOrange.opacity(0.35), lineWidth: 1)))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.hudOrange.opacity(0.3), lineWidth: 1)))
         .environment(\.colorScheme, .dark)
     }
 
     var header: some View {
         let c = counts
-        return HStack(spacing: 8) {
-            Image(systemName: "asterisk").font(.system(size: 12, weight: .heavy)).foregroundColor(.hudOrange)
-            Text("SWITCHBOARD").font(.system(size: 11, weight: .heavy)).tracking(1.5).foregroundColor(.hudText)
-            Spacer()
-            if c.needs > 0 { pill("\(c.needs) waiting", .hudAmber) }
-            if c.working > 0 { pill("\(c.working) working", .hudOrange) }
-            if c.done > 0 { pill("\(c.done) done", .hudGreen) }
-            Button { store.showMenu?() } label: {
-                Image(systemName: "gearshape.fill")
-                    .font(.system(size: 10.5)).foregroundColor(.hudDim)
-                    .frame(width: 18, height: 18).contentShape(Rectangle())
+        return HStack(spacing: 6) {
+            // Labels let clicks through to the drag handle behind them, so the whole
+            // header (not just the gaps) moves the window.
+            Group {
+                Image(systemName: "asterisk").font(.system(size: 12, weight: .heavy)).foregroundColor(.hudOrange)
+                Text("SWITCHBOARD").font(.system(size: 11, weight: .heavy)).tracking(1.5).foregroundColor(.hudText)
+                    .lineLimit(1).fixedSize()
+                    .padding(.leading, 2)
+                Spacer(minLength: 6)
+                // Full words when they fit; icon + number when all three are showing.
+                ViewThatFits(in: .horizontal) {
+                    pills(c, compact: false)
+                    pills(c, compact: true)
+                }
             }
-            .buttonStyle(.plain)
-            .help("Settings")
-            Button {
+            .allowsHitTesting(false)
+            IconButton(icon: "gearshape.fill", help: "Settings") { store.showMenu?() }
+            IconButton(icon: store.collapsed ? "chevron.down" : "chevron.up",
+                       help: store.collapsed ? "Show sessions" : "Hide sessions") {
                 withAnimation(.easeInOut(duration: 0.15)) { store.collapsed.toggle() }
-            } label: {
-                Image(systemName: store.collapsed ? "chevron.down" : "chevron.up")
-                    .font(.system(size: 10, weight: .bold)).foregroundColor(.hudDim)
-                    .frame(width: 18, height: 18).contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
         }
-        .padding(.horizontal, 4).padding(.vertical, 4)
+        .padding(.leading, 6).padding(.trailing, 2).padding(.vertical, 2)
         .background(DragHandle())
         .help("Drag to move")
     }
 
-    func pill(_ t: String, _ c: Color) -> some View {
-        Text(t).font(.system(size: 9.5, weight: .bold)).foregroundColor(c)
-            .padding(.horizontal, 6).padding(.vertical, 2)
-            .background(Capsule().fill(c.opacity(0.14)))
+    func pills(_ c: (working: Int, needs: Int, done: Int), compact: Bool) -> some View {
+        HStack(spacing: 5) {
+            if c.needs > 0 { pill(c.needs, "Waiting", "hand.raised.fill", .hudAmber, compact) }
+            if c.working > 0 { pill(c.working, "Working", "arrow.triangle.2.circlepath", .hudOrange, compact) }
+            if c.done > 0 { pill(c.done, "Done", "checkmark", .hudGreen, compact) }
+        }
+        .fixedSize()
+    }
+
+    func pill(_ n: Int, _ word: String, _ icon: String, _ c: Color, _ compact: Bool) -> some View {
+        HStack(spacing: 3) {
+            if compact { Image(systemName: icon).font(.system(size: 8.5, weight: .bold)) }
+            Text(compact ? "\(n)" : "\(n) \(word)")
+        }
+        .font(.system(size: 10.5, weight: .semibold)).monospacedDigit().foregroundColor(c)
+        .padding(.horizontal, 7).padding(.vertical, 2.5)
+        .background(Capsule().fill(c.opacity(0.14)))
+        .overlay(Capsule().stroke(c.opacity(0.25), lineWidth: 0.5))
+        .help("\(n) \(word)")
+        .accessibilityLabel("\(n) \(word)")
     }
 }
 
@@ -1464,6 +1869,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
 
     func applicationDidFinishLaunching(_ note: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        if let out = UserDefaults.standard.string(forKey: "snapshot") { snapshot(to: out); return }
 
         let host = NSHostingController(rootView: HudView().environmentObject(store))
         host.sizingOptions = [.preferredContentSize]
@@ -1559,6 +1965,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         m.addItem(.sectionHeader(title: "Desktops"))
         item("On all desktops", allDesktops, #selector(setAllDesktops))
         item("On this desktop only", !allDesktops, #selector(setOneDesktop))
+        m.addItem(.sectionHeader(title: "Size"))
+        item("Compact", !store.wide, #selector(setCompact))
+        item("Wide", store.wide, #selector(setWide))
         m.addItem(.sectionHeader(title: "Displays"))
         let several = NSScreen.screens.count > 1
         item("Stay where I put it", !followMouse, #selector(setStay))
@@ -1614,6 +2023,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
 
     @objc func setAllDesktops() { allDesktops = true; applyDesktops(); statusItem.menu = buildMenu() }
     @objc func setOneDesktop() { allDesktops = false; applyDesktops(); statusItem.menu = buildMenu() }
+    @objc func setCompact() { setWidth(wide: false) }
+    @objc func setWide() { setWidth(wide: true) }
+
+    func setWidth(wide: Bool) {
+        UserDefaults.standard.set(wide, forKey: "wide")
+        store.wide = wide
+        statusItem.menu = buildMenu()
+        // Growing to the right could push it off the edge of the display: pull it back in.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self, let vis = (self.panel.screen ?? NSScreen.main)?.visibleFrame else { return }
+            let f = self.panel.frame
+            if f.maxX > vis.maxX {
+                self.panel.setFrameOrigin(NSPoint(x: max(vis.minX, vis.maxX - f.width - 8), y: f.minY))
+            }
+        }
+    }
+
     @objc func setStay() { followMouse = false; applyFollow(); statusItem.menu = buildMenu() }
     @objc func setFollow() { followMouse = true; applyFollow(); statusItem.menu = buildMenu() }
 
@@ -1643,8 +2069,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         panel.allowsKey = false
     }
 
+    /// `Switchboard -snapshot out.png [-expandAll YES]` draws the window into a PNG
+    /// without putting it on screen (README screenshots, layout checks), then quits.
+    func snapshot(to path: String) {
+        let view = NSHostingView(rootView: HudView().environmentObject(store))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: panelWidth, height: 200),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = view
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {   // titles load in the background
+            window.setContentSize(view.fittingSize)
+            view.layoutSubtreeIfNeeded()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+                    view.cacheDisplay(in: view.bounds, to: rep)
+                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+                }
+                exit(0)   // not terminate: that would remove the running app's heartbeat
+            }
+        }
+    }
+
     func pinTop() {
-        guard let tl = topLeft else { return }
+        // While the mouse is down you may be dragging the window: re-pinning to the
+        // old position now would yank it back. windowDidMove records where it lands.
+        guard NSEvent.pressedMouseButtons == 0, let tl = topLeft else { return }
         let size = panel.frame.size
         panel.setFrameOrigin(NSPoint(x: tl.x, y: tl.y - size.height))
     }

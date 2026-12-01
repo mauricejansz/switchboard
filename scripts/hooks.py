@@ -70,11 +70,10 @@ def install(hook_path):
     wanted = {
         "SessionStart": [{"hooks": [status]}],
         "UserPromptSubmit": [{"hooks": [status]}],
-        "PreToolUse": [{"matcher": "*", "hooks": [status]},
-                       {"matcher": "AskUserQuestion", "hooks": [cmd("ask", timeout=600)]}],
+        "PreToolUse": [{"matcher": "*", "hooks": [status]}],
         "PostToolUse": [{"matcher": "*", "hooks": [status]}],
         "PostToolUseFailure": [{"matcher": "*", "hooks": [status]}],
-        "PermissionRequest": [{"matcher": "*", "hooks": [cmd("permit", timeout=600)]}],
+        "PermissionRequest": [{"matcher": "*", "hooks": [status]}],
         "PermissionDenied": [{"matcher": "*", "hooks": [status]}],
         "Notification": [{"hooks": [status]}],
         "Stop": [{"hooks": [status]}],

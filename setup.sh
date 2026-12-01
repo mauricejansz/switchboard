@@ -70,7 +70,7 @@ for cli in \
       || echo "  could not install into $cli"
   fi
 done
-[ "$installed" = 1 ] || echo "  no VS Code / Cursor found — skipped (only needed to jump to the exact terminal)"
+[ "$installed" = 1 ] || echo "  no VS Code / Cursor found — skipped (only needed to answer, reply and jump to a session from the window)"
 
 if [ "$LOGIN" = 1 ]; then
   step "Starting Switchboard at login"
@@ -95,8 +95,12 @@ cat <<'EOF'
 ✔ Done. The window sits top-right — drag it by its header.
 
   • Already-running Claude sessions pick up the hooks automatically.
-  • VS Code / Cursor: run "Developer: Restart Extension Host" once so the
-    companion extension loads in windows that were already open.
-  • Quit or hide it from the ✳︎ icon in the menu bar.
+  • VS Code / Cursor windows that were already open: run
+    "Developer: Restart Extension Host" once. If answering from the window
+    still doesn't work, use "Extensions: Install from VSIX…" and pick
+    build/switchboard-companion.vsix in this folder.
+  • Check it: cat ~/.claude/switchboard/extensions/*.json shows the version
+    each editor window has loaded.
+  • Settings, Show / Hide and Quit are in the ✳︎ menu-bar icon.
   • Remove everything again with ./uninstall.sh
 EOF
