@@ -1,0 +1,32 @@
+name: release
+
+# Push a tag like v0.2.0 → builds the app + extension and attaches them to a
+# GitHub Release. The app is ad-hoc signed only (see README → "Downloaded build").
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check VERSION matches tag
+        run: test "v$(cat VERSION)" = "${GITHUB_REF_NAME}"
+      - name: Build app
+        run: scripts/build-app.sh
+      - name: Package extension
+        run: scripts/package-extension.sh
+      - name: Zip app
+        run: cd build && ditto -c -k --keepParent Switchboard.app "Switchboard-${GITHUB_REF_NAME}.zip"
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            "build/Switchboard-${GITHUB_REF_NAME}.zip" \
+            build/switchboard-companion.vsix \
+            --title "Switchboard $GITHUB_REF_NAME" --generate-notes

@@ -1,0 +1,12 @@
+{
+  "name": "switchboard",
+  "displayName": "Switchboard companion",
+  "description": "Lets the Switchboard floating window focus the exact terminal running a Claude Code session.",
+  "version": "0.1.0",
+  "publisher": "mauricejansz",
+  "license": "UNLICENSED",
+  "engines": { "vscode": "^1.75.0" },
+  "categories": ["Other"],
+  "activationEvents": ["onStartupFinished"],
+  "main": "./extension.js"
+}
