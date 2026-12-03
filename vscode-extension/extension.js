@@ -1,7 +1,7 @@
 // Switchboard companion — runs in every VS Code / Cursor window.
 //
 // The Switchboard app drops a command into ~/.claude/switchboard/commands/:
-//   {id, ts, pid, action: "focus" | "reply" | "interrupt" | "answer", text?, answer?}
+//   {id, ts, pid, action: "focus" | "reply" | "interrupt" | "answer" | "close", text?, answer?}
 // The one window whose terminal is running that Claude process carries it out
 // and answers in ~/.claude/switchboard/acks/<id>.json. Other windows ignore it.
 const vscode = require('vscode');
@@ -126,6 +126,9 @@ async function run(cmd, term) {
       return answer(Number(cmd.pid), cmd.answer, term);
     case 'interrupt':
       term.sendText('\u001b', false); // Esc — Claude Code stops what it is doing
+      return;
+    case 'close':
+      term.dispose(); // closes the tab; Claude and the shell in it end with it
       return;
     default:
       throw new Error(`unknown action ${cmd.action}`);

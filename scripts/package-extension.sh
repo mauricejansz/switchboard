@@ -21,7 +21,7 @@ cat > "$STAGE/extension.vsixmanifest" <<XML
   <Metadata>
     <Identity Language="en-US" Id="switchboard" Version="$VER" Publisher="mauricejansz" />
     <DisplayName>Switchboard companion</DisplayName>
-    <Description xml:space="preserve">Lets the Switchboard window answer, reply to, stop and jump to the Claude Code sessions running in your terminals.</Description>
+    <Description xml:space="preserve">Lets the Switchboard window answer, reply to, stop, close and jump to the Claude Code sessions running in your terminals.</Description>
     <Categories>Other</Categories>
     <GalleryFlags>Public</GalleryFlags>
     <Properties><Property Id="Microsoft.VisualStudio.Code.Engine" Value="^1.75.0" /></Properties>

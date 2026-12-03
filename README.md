@@ -10,6 +10,9 @@ the right terminal.
 <!-- screenshot: docs/screenshot.png  (make one with: Switchboard -snapshot docs/screenshot.png) -->
 
 **See what's happening**
+- Two views: a **List**, or a **Board** with one column per status — Needs
+  your answer, Working, Running shell, Done, Idle. Switch with the button in
+  the header; the window takes the size you last gave that view.
 - Sessions listed by their real title — the same one VS Code shows on the
   terminal tab — with the project folder and status underneath. Status is
   always written out, never shown by colour alone.
@@ -33,10 +36,14 @@ the right terminal.
   while it works). **Stop**: interrupt Claude, like pressing Esc.
 - **Open in VS Code / Cursor / iTerm / Terminal**: jumps to the exact terminal
   tab running that session.
+- **End Claude session** / **Close terminal** (the **…** button, or
+  right-click a session): ends Claude, or ends it and closes its terminal tab.
+  Both ask once inside the window first; `claude --resume` picks the
+  conversation up again.
 
 **Stays out of your way**
-- Always on top; drag it anywhere by its header or edge. ✳︎ menu → **Window**
-  chooses **Compact** or **Wide**, whether it shows on **all desktops** or
+- Always on top; drag it anywhere by its header, resize it from any edge.
+  ✳︎ menu → **Window** chooses **List** or **Board**, whether it shows on **all desktops** or
   **this desktop only**, and whether it **stays where you put it** or
   **follows the mouse** to your other displays.
 - Never steals your keyboard — it only takes focus while you type in it.
@@ -45,8 +52,8 @@ the right terminal.
 
 Answering, Reply, Stop and jump-to-terminal go through the small companion
 extension, so they work for sessions running in VS Code and Cursor terminals.
-For iTerm and Terminal sessions the window shows everything and takes you to
-the session; you answer there.
+For iTerm and Terminal sessions the window shows everything, takes you to the
+session, and can end it or close its tab; you answer in the terminal.
 
 ## Install
 
@@ -116,11 +123,17 @@ no need to restart them.
 
 ### Using it
 
-- **Drag** the window by its header. **✳︎ menu-bar icon** → Show / Hide,
-  notifications, sounds, and **Window** → Compact / Wide, all desktops or
-  this desktop only, follow the mouse, reset position.
-- Click a session to open it. Click **Open in VS Code** (or Cursor, iTerm,
-  Terminal) to jump to its terminal tab.
+- **Drag** the window by its header; **resize** it from any edge or corner.
+  The header button switches between **List** and **Board**, and each view
+  keeps its own size.
+- **✳︎ menu-bar icon** → Show / Hide, notifications, sounds, and **Window** →
+  List / Board, all desktops or this desktop only, follow the mouse, reset
+  position.
+- Click a session to open it. Click **VS Code** (or Cursor, iTerm, Terminal)
+  to jump to its terminal tab. **…** (or right-click) → **End Claude
+  session** or **Close terminal**.
+- Closing an iTerm or Terminal tab: macOS asks once whether Switchboard may
+  control that app — allow it, or only Claude is ended and the tab stays.
 - Can't find the window? Menu-bar icon → **Show / Hide** brings it to the
   desktop you're on; ✳︎ → Window → **Reset position** puts it back at the top
   right.
@@ -133,8 +146,10 @@ git pull
 ./setup.sh               # add --login again if you used it
 ```
 
-Then do step 3 again in open editor windows. The installer replaces the app
-and extension in place; your settings and window position are kept.
+The installer quits the running Switchboard, replaces the app, hooks and
+extension in place and starts the new version; your settings and window
+position are kept. Then do [step 3](#3-load-the-extension-in-editor-windows-that-were-already-open)
+again in every open VS Code / Cursor window, so they run the new extension.
 
 ### Uninstall
 
@@ -198,6 +213,13 @@ Read this before installing — the window can answer permission prompts.
   Code reports an open prompt in that session. Replies are sent as plain
   pasted text (control characters and escape sequences are stripped, max
   10 000 characters).
+- **Ending and closing.** *End Claude session* sends the Claude process the
+  same signal a closing terminal would (SIGTERM), only after checking that the
+  process still belongs to that session in Claude Code's own list — never a
+  reused process id. *Close terminal* closes the VS Code / Cursor terminal
+  tab through the extension; in iTerm it closes the session with the matching
+  tty, in Terminal it types `exit` into the matching tab only after Claude has
+  exited there. Both ask for a second click first.
 - **Claude is never held up.** The hooks only record what happens; if the app
   isn't running, nothing changes about how Claude Code behaves.
 - **Local files, private to you.** Session state (which includes your recent
@@ -238,6 +260,8 @@ version would show the session list as a panel inside the VS Code extension.
 | "That prompt isn't open in the terminal any more" | It was already answered or dismissed in the terminal — nothing was typed. |
 | "Open in VS Code" doesn't select the terminal | Restart the extension host in that window. |
 | With several VS Code windows the wrong one comes forward | Known limit: the right terminal tab is selected, but macOS raises the last-used window. |
+| Close terminal in iTerm / Terminal only ends Claude | Allow Switchboard in System Settings → Privacy & Security → **Automation**. Terminal only closes the tab if its profile closes on a clean exit (Settings → Profiles → Shell → *When the shell exits*). |
+| "…is running an older Switchboard extension" | Run `./setup.sh`, then **Developer: Restart Extension Host** (Install, step 3). |
 | The window is off-screen | ✳︎ menu → Window → **Reset position** (also happens by itself when its display is unplugged). |
 | It's missing on another desktop | ✳︎ menu → Window → **On all desktops**, or Show / Hide to bring it to the current one. |
 
@@ -253,7 +277,7 @@ Checking layouts without putting the window on screen:
 
 ```bash
 # draw the window into a PNG and quit (works while the screen is locked)
-build/Switchboard.app/Contents/MacOS/Switchboard -snapshot out.png -expandAll YES -wide NO
+build/Switchboard.app/Contents/MacOS/Switchboard -snapshot out.png -expandAll YES -view board
 # …against a copy of the state folder, e.g. with made-up questions
 SWITCHBOARD_HOME=/path/to/test-state build/Switchboard.app/Contents/MacOS/Switchboard -snapshot out.png
 ```

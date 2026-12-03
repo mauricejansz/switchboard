@@ -31,6 +31,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
+  <key>NSAppleEventsUsageDescription</key><string>Switchboard closes the iTerm or Terminal tab of a Claude session when you ask it to.</string>
   <key>NSHumanReadableCopyright</key><string>© Maurice Jansz — MIT licence</string>
 </dict></plist>
 PLIST

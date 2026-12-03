@@ -31,8 +31,27 @@ let acksDir = hudDir.appendingPathComponent("acks")
 let extensionsDir = hudDir.appendingPathComponent("extensions")
 let heartbeatFile = hudDir.appendingPathComponent("app.alive")
 
-/// Compact (380 pt) or Wide (480 pt), from the ✳︎ menu → Window.
-var panelWidth: CGFloat { UserDefaults.standard.bool(forKey: "wide") ? 480 : 380 }
+/// List (one column of sessions) or Board (one column per status). Each view
+/// remembers the size you dragged the window to.
+enum ViewMode: String {
+    case list, board
+
+    var defaultSize: NSSize { self == .list ? NSSize(width: 400, height: 560) : NSSize(width: 1100, height: 640) }
+    var minSize: NSSize { self == .list ? NSSize(width: 320, height: 200) : NSSize(width: 640, height: 320) }
+
+    static var saved: ViewMode { ViewMode(rawValue: UserDefaults.standard.string(forKey: "view") ?? "") ?? .list }
+
+    var savedSize: NSSize {
+        guard let s = UserDefaults.standard.string(forKey: "size.\(rawValue)") else { return defaultSize }
+        let size = NSSizeFromString(s)
+        return NSSize(width: max(size.width, minSize.width), height: max(size.height, minSize.height))
+    }
+
+    func save(_ size: NSSize) { UserDefaults.standard.set(NSStringFromSize(size), forKey: "size.\(rawValue)") }
+}
+
+/// Height of the window when the sessions are hidden: just the header.
+let collapsedHeight: CGFloat = 50
 
 // MARK: - Theme
 
@@ -141,7 +160,19 @@ enum Status: Int {
         case .idle: return "Idle"
         }
     }
+
+    var color: Color {
+        switch self {
+        case .needsAnswer: return .hudAmber
+        case .working, .shell: return .hudOrange
+        case .done: return .hudGreen
+        case .idle: return .hudDim
+        }
+    }
 }
+
+/// What the inline confirm in a session card is asking about.
+enum CloseKind { case end, terminal }
 
 struct SessionVM: Identifiable {
     let id: String
@@ -254,7 +285,7 @@ final class Store: ObservableObject {
     @Published var sessions: [SessionVM] = []
     @Published var expanded: Set<String> = []
     @Published var collapsed = false
-    @Published var wide = UserDefaults.standard.bool(forKey: "wide")
+    @Published var mode = ViewMode.saved
     @Published var showBackground = false
     /// Answers chosen per pending id, per question text (multi-select keeps several).
     /// Prompts answered from here, until Claude moves on.
@@ -266,6 +297,8 @@ final class Store: ObservableObject {
     @Published var composing: String?          // session id whose reply box is open
     /// Expanded "show more" parts, keyed "<session id>/<part>".
     @Published var disclosed: Set<String> = []
+    /// Sessions showing the "End this session?" / "Close this terminal?" confirm.
+    @Published var confirming: [String: CloseKind] = [:]
 
     var notify = UserDefaults.standard.object(forKey: "notify") as? Bool ?? true
     var sound = UserDefaults.standard.object(forKey: "sound") as? Bool ?? true
@@ -273,6 +306,8 @@ final class Store: ObservableObject {
     var wantsKeyboard: ((Bool) -> Void)?
     /// Opens the settings menu (same as the ✳︎ menu-bar icon).
     var showMenu: (() -> Void)?
+    /// Switches between List and Board (the window resizes to that view's size).
+    var setMode: ((ViewMode) -> Void)?
 
     private var timer: Timer?
     private var seenNeeds: Set<String> = []
@@ -626,7 +661,9 @@ final class Store: ObservableObject {
             if let path = processPath(cur), let r = path.range(of: ".app/") {
                 let bundleURL = URL(fileURLWithPath: String(path[..<r.lowerBound]) + ".app")
                 let b = Bundle(url: bundleURL)
+                // "Visual Studio Code" is a wide button label; everyone calls it VS Code.
                 let name = bundleURL.deletingPathExtension().lastPathComponent
+                    .replacingOccurrences(of: "Visual Studio Code", with: "VS Code")
                 let h = HostApp(url: bundleURL, bundleId: b?.bundleIdentifier ?? "", name: name)
                 hostCache[pid] = h
                 return h
@@ -644,6 +681,159 @@ final class Store: ObservableObject {
     }
 
     func supportsTerminalCommands(_ s: SessionVM) -> Bool { host(for: s.pid)?.isVSCodeFamily ?? false }
+
+    // MARK: End Claude / Close terminal
+
+    func confirm(_ s: SessionVM, _ kind: CloseKind) {
+        confirming[s.id] = kind
+        expanded.insert(s.id)
+    }
+
+    /// VS Code and Cursor close the tab through the extension; iTerm and Terminal
+    /// through AppleScript. Other terminals: End only.
+    func canCloseTerminal(_ s: SessionVM) -> Bool {
+        guard let h = host(for: s.pid) else { return false }
+        return h.isVSCodeFamily || h.isITerm || h.isAppleTerminal
+    }
+
+    /// Still the same Claude process? Its pid must belong to this session in Claude
+    /// Code's own list — never signal a pid that has since been reused.
+    func stillRunning(_ s: SessionVM) -> Bool {
+        guard kill(s.pid, 0) == 0 else { return false }
+        let dec = JSONDecoder()
+        for url in (try? FileManager.default.contentsOfDirectory(at: registryDir, includingPropertiesForKeys: nil)) ?? []
+        where url.pathExtension == "json" {
+            if let d = try? Data(contentsOf: url), let r = try? dec.decode(RegistryEntry.self, from: d),
+               r.pid == s.pid, r.sessionId == s.id { return true }
+        }
+        return false
+    }
+
+    /// Ends Claude the way a terminal closing would: SIGTERM. Claude Code restores
+    /// the terminal and exits within about a second; `claude --resume` picks it up again.
+    func end(_ s: SessionVM, then: (() -> Void)? = nil) {
+        confirming[s.id] = nil
+        guard stillRunning(s) else { show(s.id, "This session has already ended.", false); return }
+        kill(s.pid, SIGTERM)
+        let started = Date()
+        Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { t in
+            Task { @MainActor in
+                if kill(s.pid, 0) != 0 {
+                    t.invalidate()
+                    self.refresh()
+                    then?()
+                } else if Date().timeIntervalSince(started) > 4 {
+                    t.invalidate()
+                    self.show(s.id, "Claude didn't stop. End it in the terminal.", false)
+                }
+            }
+        }
+    }
+
+    func closeTerminal(_ s: SessionVM) {
+        confirming[s.id] = nil
+        guard let h = host(for: s.pid) else { return }
+        if h.isVSCodeFamily {
+            command(s, "close") { [weak self] ok, error in
+                guard let self, !ok else { return }
+                self.show(s.id, error?.contains("unknown action") == true
+                          ? "\(h.name) is running an older Switchboard extension. Run ./setup.sh, then \"Developer: Restart Extension Host\" in \(h.name)."
+                          : (error ?? self.unreachable(s)), false)
+            }
+            return
+        }
+        // iTerm / Terminal: find the tab by its tty, end Claude first, then close it.
+        guard let tty = ttyPath(s.pid) else { show(s.id, "Couldn't find this session's terminal tab.", false); return }
+        end(s) { [weak self] in
+            let script = h.isITerm ? """
+                on run argv
+                  tell application id "com.googlecode.iterm2"
+                    repeat with w in windows
+                      repeat with t in tabs of w
+                        repeat with s in sessions of t
+                          if tty of s is item 1 of argv then
+                            close s
+                            return "ok"
+                          end if
+                        end repeat
+                      end repeat
+                    end repeat
+                  end tell
+                  return "missing"
+                end run
+                """ : """
+                on run argv
+                  tell application id "com.apple.Terminal"
+                    repeat with w in windows
+                      repeat with t in tabs of w
+                        if tty of t is item 1 of argv then
+                          do script "exit" in t
+                          return "ok"
+                        end if
+                      end repeat
+                    end repeat
+                  end tell
+                  return "missing"
+                end run
+                """
+            runAppleScript(script, args: [tty]) { out, err in
+                Task { @MainActor in
+                    guard out != "ok" else { return }
+                    let denied = err?.contains("-1743") == true || err?.contains("Not authorized") == true
+                    self?.show(s.id, denied
+                        ? "Claude ended. To close the tab too, allow Switchboard in System Settings → Privacy & Security → Automation."
+                        : "Claude ended, but the terminal tab couldn't be closed.", false)
+                }
+            }
+        }
+    }
+}
+
+/// The controlling terminal of a process, e.g. "/dev/ttys012".
+func ttyPath(_ pid: Int32) -> String? {
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+    guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+          info.e_tdev != UInt32.max, let name = devname(dev_t(bitPattern: info.e_tdev), S_IFCHR) else { return nil }
+    return "/dev/" + String(cString: name)
+}
+
+/// Runs AppleScript in osascript, off the main thread (the first run may wait on
+/// macOS asking whether Switchboard may control that terminal).
+func runAppleScript(_ source: String, args: [String], done: @escaping @Sendable (String?, String?) -> Void) {
+    DispatchQueue.global().async {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", source] + args
+        let out = Pipe(), err = Pipe()
+        p.standardOutput = out
+        p.standardError = err
+        do { try p.run() } catch { done(nil, error.localizedDescription); return }
+        p.waitUntilExit()
+        let o = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let e = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)
+        done(o, e)
+    }
+}
+
+/// A menu item that runs a closure (for menus popped from SwiftUI buttons).
+final class ActionItem: NSMenuItem {
+    private let run: () -> Void
+    init(_ title: String, enabled: Bool = true, _ run: @escaping () -> Void) {
+        self.run = run
+        super.init(title: title, action: enabled ? #selector(fire) : nil, keyEquivalent: "")
+        target = self
+    }
+    required init(coder: NSCoder) { fatalError() }
+    @objc func fire() { run() }
+}
+
+func popMenu(_ items: [NSMenuItem]) {
+    let m = NSMenu()
+    m.autoenablesItems = false
+    for i in items { i.isEnabled = i.action != nil || i.isSeparatorItem; m.addItem(i) }
+    m.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
 }
 
 struct HostApp {
@@ -654,6 +844,8 @@ struct HostApp {
         ["com.microsoft.VSCode", "com.microsoft.VSCodeInsiders", "com.todesktop.230313mzl4w4u92"]
             .contains(bundleId) || name == "Cursor"
     }
+    var isITerm: Bool { bundleId == "com.googlecode.iterm2" }
+    var isAppleTerminal: Bool { bundleId == "com.apple.Terminal" }
 }
 
 func activate(_ h: HostApp) {
@@ -900,23 +1092,28 @@ struct HudButton: View {
     let title: String
     var icon: String? = nil
     var primary = false
+    var destructive = false
     var enabled = true
     let action: () -> Void
     @State private var hover = false
+
+    var fill: Color {
+        if destructive { return Color.hudRed.opacity(hover ? 0.85 : 0.95) }
+        if primary { return Color.hudOrange.opacity(hover ? 0.88 : 1) }
+        return Color.white.opacity(hover ? 0.13 : 0.075)
+    }
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 5) {
                 if let icon { Image(systemName: icon).font(.system(size: 10.5, weight: .semibold)) }
-                Text(title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                if !title.isEmpty { Text(title).font(.system(size: 12, weight: .semibold)).lineLimit(1) }
             }
-            .foregroundColor(primary ? .black : .hudText)
-            .padding(.horizontal, 11)
+            .foregroundColor(primary || destructive ? .black : .hudText)
+            .padding(.horizontal, title.isEmpty ? 8 : 11)
             .frame(minHeight: 28)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(primary ? Color.hudOrange.opacity(hover ? 0.88 : 1) : Color.white.opacity(hover ? 0.13 : 0.075)))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(primary ? Color.clear : Color.white.opacity(0.09), lineWidth: 1))
+            .background(RoundedRectangle(cornerRadius: 6).fill(fill))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(primary || destructive ? Color.clear : Color.white.opacity(0.09), lineWidth: 1))
             .contentShape(RoundedRectangle(cornerRadius: 6))
         }
         .buttonStyle(HudPress())
@@ -1387,14 +1584,7 @@ struct SessionRow: View {
         return duration(b.timeIntervalSince(a))
     }
 
-    var statusColor: Color {
-        switch s.status {
-        case .needsAnswer: return .hudAmber
-        case .working, .shell: return .hudOrange
-        case .done: return .hudGreen
-        case .idle: return .hudDim
-        }
-    }
+    var statusColor: Color { s.status.color }
 
     static let dot = Text("  ·  ").foregroundColor(.hudDim.opacity(0.7))
 
@@ -1440,6 +1630,13 @@ struct SessionRow: View {
         .overlay(RoundedRectangle(cornerRadius: 10)
             .stroke(s.status == .needsAnswer ? Color.hudAmber.opacity(0.6) : Color.hudBorder, lineWidth: 1))
         .onHover { hover = $0 }
+        .contextMenu {
+            Button("Open \(store.host(for: s.pid)?.name ?? "terminal")") { store.open(s) }
+            Divider()
+            Button("End Claude session…") { store.confirm(s, .end) }
+            Button("Close terminal…") { store.confirm(s, .terminal) }
+                .disabled(!store.canCloseTerminal(s))
+        }
     }
 
     var header: some View {
@@ -1492,6 +1689,7 @@ struct SessionRow: View {
                     .font(.system(size: 11)).foregroundColor(f.ok ? .hudGreen : .hudAmber)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if let kind = store.confirming[s.id] { confirmBox(kind) }
             actions
         }
         .padding(.leading, 12 + Self.indent).padding(.trailing, 12)
@@ -1720,7 +1918,8 @@ struct SessionRow: View {
 
     var actions: some View {
         let terminalOK = store.supportsTerminalCommands(s)
-        return HStack(spacing: 6) {
+        // Wraps onto a second line in a narrow board column.
+        return FlowLayout(spacing: 6) {
             if s.canReply && store.composing != s.id {
                 HudButton(title: "Reply", icon: "arrowshape.turn.up.left", enabled: terminalOK) {
                     store.composing = s.id
@@ -1733,8 +1932,104 @@ struct SessionRow: View {
             }
             HudButton(title: store.host(for: s.pid)?.name ?? "Terminal", icon: "arrow.up.forward.app") { store.open(s) }
                 .help("Open the terminal running this session")
+            HudButton(title: "", icon: "ellipsis") {
+                popMenu([
+                    ActionItem("End Claude session…") { store.confirm(s, .end) },
+                    ActionItem("Close terminal…", enabled: store.canCloseTerminal(s)) { store.confirm(s, .terminal) },
+                ])
+            }
+            .help("End the session or close its terminal")
+            .accessibilityLabel("More actions")
+        }
+    }
+
+    func confirmBox(_ kind: CloseKind) -> some View {
+        let end = kind == .end
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(end ? "End this Claude session?" : "Close this terminal?")
+                .font(.system(size: 12, weight: .semibold)).foregroundColor(.hudText)
+            Text(end ? "Claude stops right away, even in the middle of a task."
+                     : "Claude stops and the terminal tab closes, with anything else running in it.")
+                .font(.system(size: 11)).foregroundColor(.hudSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            (Text("Pick the conversation up again later with ") + Text("claude --resume").font(.system(size: 11, design: .monospaced)))
+                .font(.system(size: 11)).foregroundColor(.hudDim)
+                .fixedSize(horizontal: false, vertical: true)
+            FlowLayout(spacing: 6) {
+                HudButton(title: end ? "End session" : "Close terminal", destructive: true) {
+                    if end { store.end(s) } else { store.closeTerminal(s) }
+                }
+                HudButton(title: "Cancel") { store.confirming[s.id] = nil }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.hudRed.opacity(0.08)))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.hudRed.opacity(0.35), lineWidth: 1))
+    }
+}
+
+/// One column per session status. Columns share the width; an empty one shrinks
+/// to a slim strip; too narrow for all of them, the board scrolls sideways.
+struct BoardView: View {
+    @EnvironmentObject var store: Store
+    static let order: [Status] = [.needsAnswer, .working, .shell, .done, .idle]
+    static let minColumn: CGFloat = 260
+    static let strip: CGFloat = 34
+    static let gap: CGFloat = 8
+
+    var body: some View {
+        GeometryReader { geo in
+            let groups = Self.order.map { st in (st, store.sessions.filter { $0.status == st }) }
+            let filled = groups.filter { !$0.1.isEmpty }.count
+            let free = geo.size.width - CGFloat(groups.count - filled) * Self.strip - CGFloat(groups.count - 1) * Self.gap
+            let width = max(Self.minColumn, free / CGFloat(max(filled, 1)))
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: Self.gap) {
+                    ForEach(groups, id: \.0) { st, list in
+                        if list.isEmpty { strip(st) } else { column(st, list).frame(width: width) }
+                    }
+                }
+                .frame(height: geo.size.height)
+            }
+        }
+    }
+
+    func column(_ st: Status, _ list: [SessionVM]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 7) {
+                Circle().fill(st.color).frame(width: 7, height: 7)
+                Text(st.label).font(.system(size: 12, weight: .semibold)).foregroundColor(.hudText).lineLimit(1)
+                Spacer(minLength: 4)
+                Text("\(list.count)").font(.system(size: 11, weight: .semibold)).monospacedDigit().foregroundColor(.hudDim)
+            }
+            .padding(.horizontal, 4).padding(.top, 2)
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 6) { ForEach(list) { SessionRow(s: $0) } }
+            }
+        }
+        .padding(8)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.025)))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.hudBorder, lineWidth: 1))
+    }
+
+    func strip(_ st: Status) -> some View {
+        VStack(spacing: 12) {
+            Text("0").font(.system(size: 11, weight: .semibold)).monospacedDigit().foregroundColor(.hudDim)
+            Text(st.label).font(.system(size: 11, weight: .medium)).foregroundColor(.hudDim)
+                .fixedSize()
+                .rotationEffect(.degrees(90))
+                .frame(width: 14, height: 130)
             Spacer(minLength: 0)
         }
+        .padding(.vertical, 10)
+        .frame(width: Self.strip)
+        .frame(maxHeight: .infinity)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.015)))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.hudBorder, lineWidth: 1))
+        .help("\(st.label): none")
+        .accessibilityLabel("\(st.label), no sessions")
     }
 }
 
@@ -1745,12 +2040,6 @@ struct HudView: View {
         (store.sessions.filter { $0.status == .working || $0.status == .shell }.count,
          store.sessions.filter { $0.status == .needsAnswer }.count,
          store.sessions.filter { $0.status == .done }.count)
-    }
-
-    /// Never taller than the screen it's on, so the bottom can't be cut off.
-    var listMaxHeight: CGFloat {
-        let screen = NSScreen.main?.visibleFrame.height ?? 900
-        return max(240, min(640, screen - 140))
     }
 
     var body: some View {
@@ -1764,20 +2053,21 @@ struct HudView: View {
                             .font(.system(size: 11)).foregroundColor(.hudDim)
                     }
                     .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity).padding(.vertical, 18)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if store.mode == .board {
+                    BoardView()
                 } else {
                     ScrollView(.vertical, showsIndicators: false) {
                         VStack(spacing: 6) {
                             ForEach(store.sessions) { SessionRow(s: $0) }
                         }
                     }
-                    .frame(maxHeight: listMaxHeight)
-                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
         .padding(10)
-        .frame(width: store.wide ? 480 : 380)
+        // The window decides the size (you can drag its edges); the content fills it.
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(DragHandle())
         .background(
             RoundedRectangle(cornerRadius: 14).fill(Color.hudBg)
@@ -1797,12 +2087,19 @@ struct HudView: View {
                     .padding(.leading, 2)
                 Spacer(minLength: 6)
                 // Full words when they fit; icon + number when all three are showing.
-                ViewThatFits(in: .horizontal) {
-                    pills(c, compact: false)
-                    pills(c, compact: true)
+                // The board's columns already show the counts.
+                if store.mode == .list || store.collapsed {
+                    ViewThatFits(in: .horizontal) {
+                        pills(c, compact: false)
+                        pills(c, compact: true)
+                    }
                 }
             }
             .allowsHitTesting(false)
+            IconButton(icon: store.mode == .list ? "rectangle.split.3x1" : "list.bullet",
+                       help: store.mode == .list ? "Board view" : "List view") {
+                store.setMode?(store.mode == .list ? .board : .list)
+            }
             IconButton(icon: "gearshape.fill", help: "Settings") { store.showMenu?() }
             IconButton(icon: store.collapsed ? "chevron.down" : "chevron.up",
                        help: store.collapsed ? "Show sessions" : "Hide sessions") {
@@ -1854,6 +2151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     let store = Store()
     var topLeft: NSPoint?
     var badge: AnyCancellable?
+    var collapseSink: AnyCancellable?
 
     // Window settings (✳︎ menu → Window), remembered between launches.
     var allDesktops: Bool {
@@ -1872,10 +2170,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         if let out = UserDefaults.standard.string(forKey: "snapshot") { snapshot(to: out); return }
 
         let host = NSHostingController(rootView: HudView().environmentObject(store))
-        host.sizingOptions = [.preferredContentSize]
+        host.sizingOptions = []   // the window sets the size; you can drag its edges
 
-        panel = HudPanel(contentRect: NSRect(x: 0, y: 0, width: panelWidth, height: 120),
-                         styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
+        let size = store.mode.savedSize
+        panel = HudPanel(contentRect: NSRect(origin: .zero, size: size),
+                         styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView, .resizable],
                          backing: .buffered, defer: false)
         panel.contentViewController = host
         panel.isOpaque = false
@@ -1889,14 +2188,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         applyFollow()
 
         if let screen = NSScreen.main?.visibleFrame {
-            topLeft = NSPoint(x: screen.maxX - panelWidth - 16, y: screen.maxY - 12)
+            topLeft = NSPoint(x: screen.maxX - size.width - 16, y: screen.maxY - 12)
         }
         if let s = UserDefaults.standard.string(forKey: "topLeft") {
             let p = NSPointFromString(s)
             if NSScreen.screens.contains(where: { $0.frame.contains(p) }) { topLeft = p }
         }
-        pinTop()
+        applyFrame()
         panel.orderFrontRegardless()
+
+        // Hiding the sessions shrinks the window to its header; showing them restores the size.
+        collapseSink = store.$collapsed.dropFirst().removeDuplicates().sink { [weak self] _ in
+            DispatchQueue.main.async { self?.applyFrame(animate: true) }
+        }
+        store.setMode = { [weak self] m in self?.setMode(m) }
 
         store.wantsKeyboard = { [weak self] want in self?.keyboard(want) }
         store.showMenu = { [weak self] in
@@ -1965,9 +2270,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         m.addItem(.sectionHeader(title: "Desktops"))
         item("On all desktops", allDesktops, #selector(setAllDesktops))
         item("On this desktop only", !allDesktops, #selector(setOneDesktop))
-        m.addItem(.sectionHeader(title: "Size"))
-        item("Compact", !store.wide, #selector(setCompact))
-        item("Wide", store.wide, #selector(setWide))
+        m.addItem(.sectionHeader(title: "View"))
+        item("List", store.mode == .list, #selector(setList))
+        item("Board", store.mode == .board, #selector(setBoard))
         m.addItem(.sectionHeader(title: "Displays"))
         let several = NSScreen.screens.count > 1
         item("Stay where I put it", !followMouse, #selector(setStay))
@@ -2015,29 +2320,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         guard let c = candidate, Date().timeIntervalSince(c.since) > 0.8 else { return }
         candidate = nil
         let from = current.visibleFrame, to = target.visibleFrame
-        let x = min(max(to.maxX - (from.maxX - tl.x), to.minX), to.maxX - panelWidth)
+        let x = min(max(to.maxX - (from.maxX - tl.x), to.minX), to.maxX - panel.frame.width)
         let y = min(max(to.maxY - (from.maxY - tl.y), to.minY + 120), to.maxY)
         topLeft = NSPoint(x: x, y: y)
-        pinTop()
+        applyFrame()
     }
 
     @objc func setAllDesktops() { allDesktops = true; applyDesktops(); statusItem.menu = buildMenu() }
     @objc func setOneDesktop() { allDesktops = false; applyDesktops(); statusItem.menu = buildMenu() }
-    @objc func setCompact() { setWidth(wide: false) }
-    @objc func setWide() { setWidth(wide: true) }
+    @objc func setList() { setMode(.list) }
+    @objc func setBoard() { setMode(.board) }
 
-    func setWidth(wide: Bool) {
-        UserDefaults.standard.set(wide, forKey: "wide")
-        store.wide = wide
-        statusItem.menu = buildMenu()
-        // Growing to the right could push it off the edge of the display: pull it back in.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-            guard let self, let vis = (self.panel.screen ?? NSScreen.main)?.visibleFrame else { return }
-            let f = self.panel.frame
-            if f.maxX > vis.maxX {
-                self.panel.setFrameOrigin(NSPoint(x: max(vis.minX, vis.maxX - f.width - 8), y: f.minY))
-            }
-        }
+    /// Switch view; the window takes that view's size, keeping its top-left corner.
+    func setMode(_ m: ViewMode) {
+        UserDefaults.standard.set(m.rawValue, forKey: "view")
+        store.mode = m
+        statusItem?.menu = buildMenu()
+        applyFrame(animate: true)
     }
 
     @objc func setStay() { followMouse = false; applyFollow(); statusItem.menu = buildMenu() }
@@ -2046,8 +2345,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     @objc func resetPosition() {
         guard let screen = (NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
                             ?? NSScreen.main)?.visibleFrame else { return }
-        topLeft = NSPoint(x: screen.maxX - panelWidth - 16, y: screen.maxY - 12)
-        pinTop()
+        topLeft = NSPoint(x: screen.maxX - panel.frame.width - 16, y: screen.maxY - 12)
+        applyFrame()
         panel.orderFrontRegardless()
     }
 
@@ -2073,11 +2372,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     /// without putting it on screen (README screenshots, layout checks), then quits.
     func snapshot(to path: String) {
         let view = NSHostingView(rootView: HudView().environmentObject(store))
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: panelWidth, height: 200),
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: store.mode.defaultSize),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = view
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {   // titles load in the background
-            window.setContentSize(view.fittingSize)
             view.layoutSubtreeIfNeeded()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                 if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
@@ -2089,16 +2387,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         }
     }
 
-    func pinTop() {
-        // While the mouse is down you may be dragging the window: re-pinning to the
-        // old position now would yank it back. windowDidMove records where it lands.
-        guard NSEvent.pressedMouseButtons == 0, let tl = topLeft else { return }
-        let size = panel.frame.size
-        panel.setFrameOrigin(NSPoint(x: tl.x, y: tl.y - size.height))
+    /// Size the window for the current view (or just its header while the sessions
+    /// are hidden), keeping its top-left corner where you put it and the whole
+    /// window on the display it is on.
+    func applyFrame(animate: Bool = false) {
+        guard let tl = topLeft else { return }
+        let mode = store.mode
+        var size = mode.savedSize
+        if store.collapsed { size.height = collapsedHeight }
+        var x = tl.x, top = tl.y
+        if let vis = (NSScreen.screens.first { $0.frame.contains(tl) } ?? NSScreen.main)?.visibleFrame {
+            size.width = min(size.width, vis.width - 16)
+            size.height = min(size.height, vis.height - 16)
+            x = min(max(x, vis.minX + 8), vis.maxX - size.width - 8)
+            top = min(max(top, vis.minY + size.height + 8), vis.maxY)
+        }
+        // Hidden sessions: only the width can be dragged.
+        panel.minSize = NSSize(width: mode.minSize.width, height: store.collapsed ? collapsedHeight : mode.minSize.height)
+        panel.maxSize = NSSize(width: 10_000, height: store.collapsed ? collapsedHeight : 10_000)
+        panel.setFrame(NSRect(x: x, y: top - size.height, width: size.width, height: size.height),
+                       display: true, animate: animate && panel.isVisible)
+        topLeft = NSPoint(x: x, y: top)
     }
 
-    // Keep the top edge fixed while the content grows and shrinks.
-    func windowDidResize(_ note: Notification) { pinTop() }
+    /// A borderless window ignores minSize while you drag, so clamp here.
+    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        let m = store.mode.minSize
+        return NSSize(width: max(frameSize.width, m.width),
+                      height: store.collapsed ? collapsedHeight : max(frameSize.height, m.height))
+    }
+
+    /// You dragged an edge: remember that size for this view.
+    func windowDidEndLiveResize(_ note: Notification) {
+        var size = panel.frame.size
+        if store.collapsed { size.height = store.mode.savedSize.height }
+        store.mode.save(size)
+        windowDidMove(note)   // dragging the top edge moves the top-left corner
+    }
 
     func windowDidMove(_ note: Notification) {
         let f = panel.frame
